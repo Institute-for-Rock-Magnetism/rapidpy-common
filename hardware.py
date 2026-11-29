@@ -452,13 +452,12 @@ class MotorSerialClient:
         self._position_observer = observer
 
     def _notify_position(self, axis: MotorAxisConfig, pos: int) -> None:
-        observer = getattr(self, "_position_observer", None)
-        if observer is None:
-            return
-        try:
-            observer(axis, time.perf_counter(), pos)
-        except Exception:
-            pass
+        for observer in (getattr(self, "_position_observer", None), getattr(self, "telemetry_position", None)):
+            if observer is not None:
+                try:
+                    observer(axis, time.perf_counter(), pos)
+                except Exception:
+                    pass
 
     def wait_for_motor_stop(self, axis: MotorAxisConfig, timeout_s: float = 120.0) -> None:
         start = time.monotonic()

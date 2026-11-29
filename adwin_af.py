@@ -619,7 +619,7 @@ class AdwinAFController:
         raise AdwinError(f"Unsupported coil {coil!r}; expected axial/transverse.")
 
     def run_ramp(self, request: AdwinRampRequest, timeout_s: float = 90.0,
-                 *, should_cancel: Callable[[], bool] | None = None) -> AdwinRampResult:
+                 *, should_cancel: Callable[[], bool] | None = None, capture_monitor_peak=False) -> AdwinRampResult:
         for name in ("slope_up", "slope_down", "sine_freq_hz", "io_rate_hz"):
             value = getattr(request, name)
             if isinstance(value, bool) or not math.isfinite(float(value)) or float(value) <= 0:
@@ -636,6 +636,8 @@ class AdwinAFController:
             raise AdwinError("AF ramp requires a supported calibrated/clip mode and non-negative integer hold time.")
         if not math.isfinite(float(timeout_s)) or timeout_s <= 0:
             raise AdwinError("AF ramp timeout must be finite and positive.")
+        if capture_monitor_peak and request.ramp_mode != 3:
+            raise AdwinError("Monitor peak capture requires the fixed-drive clip process.")
         if should_cancel is not None and should_cancel():
             raise AdwinError("ADWIN AF ramp cancelled before initialization.")
         self.boot_board()
@@ -693,6 +695,15 @@ class AdwinAFController:
             timestep_s=self.get_fpar(6),
             points_per_period=self.get_fpar(7),
         )
+        if capture_monitor_peak:
+            # FPar_4 is reset at the end of each half-period by sineout.bas.
+            # Use the clip process's saved ADC waveform for the full-ramp peak.
+            if not 1 <= result.in_count <= 1_000_000:
+                raise AdwinError("The AF calibration ADC capture has an invalid sample count.")
+            samples = self.get_data_long(31, 1, result.in_count)
+            if len(samples) != result.in_count:
+                raise AdwinError("The AF calibration ADC capture is incomplete.")
+            result.monitor_peak_v = max(abs(self.count_to_voltage(value)) for value in samples)
 
         self.clear_all_processes()
         return result
