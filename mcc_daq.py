@@ -4,6 +4,7 @@ Signatures/constants are from VB6/CBW.BAS and frmMCC.frm. Loading/probing
 never configures a port or writes an output. Drivers must be installed by the lab.
 """
 import ctypes
+from ctypes.util import find_library
 import math
 import os
 import struct
@@ -25,7 +26,7 @@ class MccDaq:
                 raise MccError("MCC Universal Library requires Windows.")
             name = "cbw64.dll" if struct.calcsize("P") == 8 else "cbw32.dll"
             try:
-                dll = ctypes.WinDLL(name)
+                dll = ctypes.WinDLL(find_library(name) or name)
             except OSError as exc:
                 raise MccError(f"Cannot load {name}; install the matching MCC Universal Library driver.") from exc
             signatures = {
@@ -94,3 +95,8 @@ class MccDaq:
         if value.value not in (0, 1):
             raise MccError('MCC bit readback is not binary.')
         return int(value.value)
+
+    def release_digital_output(self, port: int, bit: int):
+        """Return a driven bit to input mode."""
+        self._checked("cbDConfigBit", self.dll.cbDConfigBit(self.board, port, bit, 2))
+        self._configured_bits.discard((port, bit))
