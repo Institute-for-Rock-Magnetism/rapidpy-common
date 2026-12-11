@@ -139,6 +139,10 @@ class AdwinError(RuntimeError):
     """Raised when ADWIN board operations fail."""
 
 
+class AdwinRampCancelled(AdwinError):
+    """The AF ramp stopped cooperatively."""
+
+
 @dataclass(slots=True)
 class AdwinBoardConfig:
     board_num: int = 1
@@ -636,10 +640,8 @@ class AdwinAFController:
             raise AdwinError("AF ramp requires a supported calibrated/clip mode and non-negative integer hold time.")
         if not math.isfinite(float(timeout_s)) or timeout_s <= 0:
             raise AdwinError("AF ramp timeout must be finite and positive.")
-        if capture_monitor_peak and request.ramp_mode != 3:
-            raise AdwinError("Monitor peak capture requires the fixed-drive clip process.")
         if should_cancel is not None and should_cancel():
-            raise AdwinError("ADWIN AF ramp cancelled before initialization.")
+            raise AdwinRampCancelled("ADWIN AF ramp cancelled before initialization.")
         self.boot_board()
         self.set_af_relays(request.active_coil, one_chan_on=True)
         self.clear_all_processes()
@@ -672,7 +674,7 @@ class AdwinAFController:
         try:
             while True:
                 if should_cancel is not None and should_cancel():
-                    raise AdwinError("ADWIN AF ramp cancelled while running.")
+                    raise AdwinRampCancelled("ADWIN AF ramp cancelled while running.")
                 if self.get_par(4) == 7:
                     break
                 if time.monotonic() - start > timeout_s:
@@ -697,7 +699,7 @@ class AdwinAFController:
         )
         if capture_monitor_peak:
             # FPar_4 is reset at the end of each half-period by sineout.bas.
-            # Use the clip process's saved ADC waveform for the full-ramp peak.
+            # Calibrated and clip modes save the ADC waveform for the full-ramp peak.
             if not 1 <= result.in_count <= 1_000_000:
                 raise AdwinError("The AF calibration ADC capture has an invalid sample count.")
             samples = self.get_data_long(31, 1, result.in_count)
