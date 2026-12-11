@@ -6,7 +6,7 @@ import os
 import platform
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -140,6 +140,10 @@ class AdwinError(RuntimeError):
     """Raised when ADWIN board operations fail."""
 
 
+class AdwinRampCancelled(AdwinError):
+    """The AF ramp stopped cooperatively."""
+
+
 @dataclass(slots=True)
 class AdwinBoardConfig:
     board_num: int = 1
@@ -195,6 +199,9 @@ class AdwinRampResult:
     down_slope_vps: float
     timestep_s: float
     points_per_period: float
+
+
+AdwinRampObserver = Callable[[str, AdwinRampRequest, AdwinRampResult | None, bool], None]
 
 
 @dataclass(slots=True)
@@ -637,7 +644,23 @@ class AdwinAFController:
         raise AdwinError(f"Unsupported coil {coil!r}; expected axial/transverse.")
 
     def run_ramp(self, request: AdwinRampRequest, timeout_s: float = 90.0,
-                 *, should_cancel: Callable[[], bool] | None = None, capture_monitor_peak=False) -> AdwinRampResult:
+                 *, should_cancel: Callable[[], bool] | None = None, capture_monitor_peak=False,
+                 observer: AdwinRampObserver | None = None) -> AdwinRampResult:
+        """Run the ramp and optionally send snapshots to a nonblocking observer.
+
+        The observer receives the event, request, result if available, and whether
+        the result contains a full-ramp monitor peak.
+        """
+        def observe(event: str, result: AdwinRampResult | None = None) -> None:
+            if observer is None:
+                return
+            try:
+                observer(event, replace(request), replace(result) if result is not None else None,
+                         result is not None and capture_monitor_peak)
+            except Exception:
+                # Display telemetry must not affect ramp completion or recovery.
+                pass
+
         self.last_ramp_times = None
         for name in ("slope_up", "slope_down", "sine_freq_hz", "io_rate_hz"):
             value = getattr(request, name)
@@ -655,12 +678,12 @@ class AdwinAFController:
             raise AdwinError("AF ramp requires a supported calibrated/clip mode and non-negative integer hold time.")
         if not math.isfinite(float(timeout_s)) or timeout_s <= 0:
             raise AdwinError("AF ramp timeout must be finite and positive.")
-        if capture_monitor_peak and request.ramp_mode != 3:
-            raise AdwinError("Monitor peak capture requires the fixed-drive clip process.")
+        if capture_monitor_peak and request.ramp_mode not in {2, 3}:
+            raise AdwinError("Monitor peak capture requires calibrated or fixed-drive clip mode.")
         if self.board.ramp_dac_chan not in (1, 2) or not 1 <= self.board.monitor_adc_chan <= 16:
             raise AdwinError("AF requires a configured DAC in 1..2 and ADC in 1..16.")
         if should_cancel is not None and should_cancel():
-            raise AdwinError("ADWIN AF ramp cancelled before initialization.")
+            raise AdwinRampCancelled("ADWIN AF ramp cancelled before initialization.")
         pauses = AdwinAfPauseConstants()
         self.boot_board()
         self.set_af_relays(request.active_coil, one_chan_on=True)
@@ -695,10 +718,11 @@ class AdwinAFController:
 
         start = time.monotonic()
         try:
+            observe("start")
             time.sleep(0.1)
             while True:
                 if should_cancel is not None and should_cancel():
-                    raise AdwinError("ADWIN AF ramp cancelled while running.")
+                    raise AdwinRampCancelled("ADWIN AF ramp cancelled while running.")
                 time.sleep(0.2)
                 if self.get_par(4) == 7:
                     break
@@ -726,7 +750,7 @@ class AdwinAFController:
         )
         if capture_monitor_peak:
             # FPar_4 is reset at the end of each half-period by sineout.bas.
-            # Use the clip process's saved ADC waveform for the full-ramp peak.
+            # Calibrated and clip modes save the ADC waveform for the full-ramp peak.
             if not 1 <= result.in_count <= 1_000_000:
                 raise AdwinError("The AF calibration ADC capture has an invalid sample count.")
             samples = self.get_data_long(31, 1, result.in_count)
@@ -737,6 +761,7 @@ class AdwinAFController:
         self.clear_all_processes()
         time.sleep(pauses.after_clear_s)
         self.last_ramp_times = started_at, ended_at
+        observe("result", result)
         return result
 
     def run_dense_loopback(

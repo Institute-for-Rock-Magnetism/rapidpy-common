@@ -664,6 +664,11 @@ class _Gm0GaussmeterBackend:
             value=float(self._driver.gm0_getvalue(self._handle)),
         )
 
+    def raw_settings(self) -> tuple[int, int, int]:
+        self._require_connection()
+        driver, handle = self._driver, self._handle
+        return int(driver.gm0_getrange(handle)), int(driver.gm0_getmode(handle)), int(driver.gm0_getunits(handle))
+
     def read(self, *, wait_for_new_data: bool = False, sample_timeout_s: float = DEFAULT_SAMPLE_TIMEOUT_S) -> GaussmeterReading:
         if wait_for_new_data:
             self.wait_for_data(sample_timeout_s)
@@ -814,6 +819,7 @@ class _FwBellGaussmeterBackend:
         self._range_index = 4
         self._handle = -1
         self.connected = False
+        self.identity = None
 
     @property
     def dll_path(self) -> Path:
@@ -828,6 +834,7 @@ class _FwBellGaussmeterBackend:
         dll_text = parsed.get("dll")
         if dll_text:
             self._dll_path = Path(dll_text)
+        self.identity = parsed.get("response")
         self._handle = 1
         self.connected = True
 
@@ -940,10 +947,11 @@ class GaussmeterClient:
         port: int = AUTO_PORT,
         mode: int = DEFAULT_MODE,
         dll_search_paths: Sequence[str | Path] | None = None,
+        backend: str | None = None,
     ) -> None:
         self.port = port
         self.mode = mode
-        self._backend = self._create_backend(port=port, mode=mode, dll_search_paths=dll_search_paths)
+        self._backend = self._create_backend(port=port, mode=mode, dll_search_paths=dll_search_paths, backend=backend)
 
     @staticmethod
     def _create_backend(
@@ -951,14 +959,28 @@ class GaussmeterClient:
         port: int,
         mode: int,
         dll_search_paths: Sequence[str | Path] | None,
+        backend: str | None = None,
     ) -> _Gm0GaussmeterBackend | _FwBellGaussmeterBackend:
-        if port != AUTO_PORT:
+        if backend == "fwbell":
+            return _FwBellGaussmeterBackend(port=port, mode=mode, dll_search_paths=dll_search_paths)
+        if backend not in (None, "gm0"):
+            raise ValueError(f"Unsupported gaussmeter backend: {backend!r}")
+        if port != AUTO_PORT or backend == "gm0":
             return _Gm0GaussmeterBackend(port=port, mode=mode, dll_search_paths=dll_search_paths)
 
         try:
             return _Gm0GaussmeterBackend(port=port, mode=mode, dll_search_paths=dll_search_paths)
         except GaussmeterDriverError:
             return _FwBellGaussmeterBackend(port=port, mode=mode, dll_search_paths=dll_search_paths)
+
+    @property
+    def identity(self) -> str | None:
+        return getattr(self._backend, "identity", None)
+
+    def raw_settings(self) -> tuple[int, int, int]:
+        if not isinstance(self._backend, _Gm0GaussmeterBackend):
+            raise GaussmeterError("Raw gm0 settings require the serial backend.")
+        return self._backend.raw_settings()
 
     @property
     def dll_path(self) -> Path:
