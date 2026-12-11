@@ -164,6 +164,10 @@ class MotorSerialClient:
         payload = f"{command}\r\n".encode("ascii", errors="ignore")
         self._last_command = str(command)
         try:
+            for name in ("reset_input_buffer", "reset_output_buffer"):
+                clear = getattr(self._serial, name, None)
+                if callable(clear):
+                    clear()
             self._serial.write(payload)
             self._serial.flush()
         except Exception as exc:
@@ -244,7 +248,8 @@ class MotorSerialClient:
 
     @staticmethod
     def _parse_position(response: str) -> int:
-        if len(response) >= 20:
+        # VB6's 20-byte reply includes the CR that read_ascii strips.
+        if len(response) >= 19:
             token = response[10:14] + response[15:19]
             try:
                 raw = int(token, 16)
@@ -573,6 +578,7 @@ class MotorSerialClient:
         speed_index: int,
         wait_for_stop: bool = True,
     ) -> MoveResult:
+        starting_pos = self.read_position(axis)
         speed_index = max(0, min(2, int(speed_index)))
         speeds = [self.config.lift_speed_slow, self.config.lift_speed_normal, self.config.lift_speed_fast]
         result = self.move_motor(
@@ -587,7 +593,7 @@ class MotorSerialClient:
             return result
         curpos = self.read_position(axis)
         if abs(curpos - target) > 100 and target != 0:
-            mid = int((curpos + self._last_position.get(axis.motor_id, curpos)) / 2)
+            mid = round((curpos + starting_pos) / 2)
             self.move_motor(axis, mid, self.config.lift_speed_slow, wait_for_stop=True, acceleration=96637)
             self.move_motor(axis, target, speeds[speed_index], wait_for_stop=True, acceleration=96637)
             curpos = self.read_position(axis)

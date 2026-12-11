@@ -658,10 +658,10 @@ class AdwinAFController:
         self.set_par(31, request.ramp_mode)
         self.set_par(32, self.board.ramp_dac_chan)
         self.set_par(33, self.board.monitor_adc_chan)
-        self.set_par(34, int(1_000_000.0 / request.io_rate_hz * 40.0))
+        self.set_par(34, round(1_000_000.0 / request.io_rate_hz * 40.0))
         self.set_par(35, int(request.noise_level))
-        self.set_par(36, int(request.hold_ms * request.sine_freq_hz / 1000.0))
-        self.set_par(37, int(request.ramp_peak_voltage * request.sine_freq_hz / max(request.slope_down, 1e-9)))
+        self.set_par(36, round(request.hold_ms * request.sine_freq_hz / 1000.0))
+        self.set_par(37, round(request.ramp_peak_voltage * request.sine_freq_hz / request.slope_down))
         self.set_par(38, int(request.ramp_down_mode))
 
         ret = int(self._dll.ADB_Start(self.board.process_num, self._dev))
@@ -685,7 +685,7 @@ class AdwinAFController:
             raise
 
         result = AdwinRampResult(
-            out_count=self.get_par(5),
+            out_count=max(0, self.get_par(5) - 10),
             in_count=max(0, self.get_par(6) - 10),
             up_count=self.get_par(7),
             down_start=self.get_par(8),
