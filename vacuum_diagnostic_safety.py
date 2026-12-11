@@ -19,12 +19,22 @@ def vacuum_binding(vacuum, port=None, baud=None):
     return binding
 
 
+def vacuum_serial_off_acknowledged(output, evidence):
+    command, replies = {
+        'pump': ('10M00', ('ACK', 'OFF', 'MOTOR OFF', 'PUMP OFF')),
+        'valve': ('10V00', ('ACK', 'CLOSED', 'VALVE CLOSED')),
+    }[output]
+    if not isinstance(evidence, dict) or evidence.get('command') != command:
+        return False
+    reply = evidence.get('reply')
+    return isinstance(reply, str) and ' '.join(reply.upper().replace('-', ' ').split()) in replies
+
+
 def vacuum_output_evidence(binding, action, evidence, *, positive_off=False):
     """Match every commanded output to all of its configured transports."""
     commands = {
-        ('pump', True): ('10MFF', ()), ('valve', True): ('10VFF', ()),
-        ('pump', False): ('10M00', ('ACK', 'OFF', 'MOTOR OFF', 'PUMP OFF')),
-        ('valve', False): ('10V00', ('ACK', 'CLOSED', 'VALVE CLOSED')),
+        ('pump', True): '10MFF', ('valve', True): '10VFF',
+        ('pump', False): '10M00', ('valve', False): '10V00',
     }
     sequence = {
         'enable': (('pump', True), ('valve', True)),
@@ -35,20 +45,19 @@ def vacuum_output_evidence(binding, action, evidence, *, positive_off=False):
         return False
     serial = bool(binding.get('port'))
     mcc = binding.get('mcc_outputs', {})
-    if (not serial and set(mcc) != {'pump', 'valve'}) or len(evidence) != 2 * int(serial) + len(mcc):
+    if (not isinstance(mcc, dict) or set(mcc) - {'pump', 'valve'}
+            or (not serial and set(mcc) != {'pump', 'valve'})
+            or len(evidence) != 2 * int(serial) + len(mcc)):
         return False
     entries = iter(evidence)
     for output, enabled in sequence:
         if serial:
             item = next(entries)
-            command, off_replies = commands[output, enabled]
-            if (not isinstance(item, dict) or item.get('command') != command
+            if (not isinstance(item, dict) or item.get('command') != commands[output, enabled]
                     or not isinstance(item.get('reply'), str) or not item['reply'].strip()):
                 return False
-            if positive_off and not enabled:
-                reply = ' '.join(item['reply'].upper().replace('-', ' ').split())
-                if reply not in off_replies:
-                    return False
+            if positive_off and not enabled and not vacuum_serial_off_acknowledged(output, item):
+                return False
         if output in mcc:
             item = next(entries)
             channel = mcc.get(output)
