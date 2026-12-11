@@ -19,6 +19,27 @@ from .af_history import (firing_observation_active, firing_waveform_requested, m
                          retain_firing_adc, retain_firing_dac)
 from .af_readback_guard import AfCommissioningGuard, AfReadbackAbort, AfReadbackGuard
 
+
+def default_sineout_process_file() -> str:
+    """Locate the compiled ADwin sine process (sineout.T91) for source and packaged apps.
+
+    Order: RAPID_ADWIN_PROCESS_FILE, the copy bundled inside a PyInstaller exe,
+    then the repository's VB6/ADwin folder. Returns "" when none exists.
+    """
+    import sys
+    candidates = []
+    override = os.environ.get("RAPID_ADWIN_PROCESS_FILE", "").strip()
+    if override:
+        candidates.append(Path(override))
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        candidates.append(Path(bundle) / "VB6" / "ADwin" / "sineout.T91")
+    candidates.append(Path(__file__).resolve().parents[2] / "VB6" / "ADwin" / "sineout.T91")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
 logger = logging.getLogger(__name__)
 
 
