@@ -11,8 +11,64 @@ from .af_diagnostic_safety import publish_diagnostic_record
 
 
 def vacuum_binding(vacuum, port=None, baud=None):
-    return {'port': (vacuum._port if port is None else port).strip().upper(),
-            'baud': vacuum._baud if baud is None else baud}
+    binding = {'port': (vacuum._port if port is None else port).strip().upper(),
+               'baud': vacuum._baud if baud is None else baud}
+    mcc = getattr(vacuum, 'mcc_bindings', None)
+    if mcc:
+        binding['mcc_outputs'] = {output: list(channel) for output, channel in mcc.items()}
+    return binding
+
+
+_VACUUM_SERIAL_REPLIES = {
+    ('pump', True): ('10MFF', ('ACK', 'ON', 'MOTOR ON', 'PUMP ON')),
+    ('valve', True): ('10VFF', ('ACK', 'OPEN', 'VALVE OPEN')),
+    ('pump', False): ('10M00', ('ACK', 'OFF', 'MOTOR OFF', 'PUMP OFF')),
+    ('valve', False): ('10V00', ('ACK', 'CLOSED', 'VALVE CLOSED')),
+}
+
+
+def vacuum_serial_acknowledged(output, enabled, evidence):
+    command, replies = _VACUUM_SERIAL_REPLIES[output, enabled]
+    if not isinstance(evidence, dict) or evidence.get('command') != command:
+        return False
+    reply = evidence.get('reply')
+    return isinstance(reply, str) and ' '.join(reply.upper().replace('-', ' ').split()) in replies
+
+
+def vacuum_output_evidence(binding, action, evidence, *, positive_off=False):
+    """Match every commanded output to all of its configured transports."""
+    sequence = {
+        'enable': (('pump', True), ('valve', True)),
+        'pump_ready': (('valve', False), ('pump', True)),
+        'release': (('valve', False), ('pump', False)),
+    }.get(action)
+    if sequence is None or not isinstance(evidence, (list, tuple)):
+        return False
+    serial = bool(binding.get('port'))
+    mcc = binding.get('mcc_outputs', {})
+    if (not isinstance(mcc, dict) or set(mcc) - {'pump', 'valve'}
+            or (not serial and set(mcc) != {'pump', 'valve'})
+            or len(evidence) != 2 * int(serial) + len(mcc)):
+        return False
+    entries = iter(evidence)
+    for output, enabled in sequence:
+        if serial:
+            item = next(entries)
+            if (not isinstance(item, dict) or item.get('command') != _VACUUM_SERIAL_REPLIES[output, enabled][0]
+                    or not isinstance(item.get('reply'), str) or not item['reply'].strip()):
+                return False
+            if positive_off and not enabled and not vacuum_serial_acknowledged(output, False, item):
+                return False
+        if output in mcc:
+            item = next(entries)
+            channel = mcc.get(output)
+            if (not isinstance(item, dict) or item.get('transport') != 'mcc'
+                    or item.get('output') != output
+                    or [item.get(key) for key in ('board', 'port', 'bit')] != channel
+                    or any(type(item.get(key)) is not int or item[key] != int(enabled)
+                           for key in ('requested', 'readback'))):
+                return False
+    return True
 
 
 @dataclass(frozen=True)

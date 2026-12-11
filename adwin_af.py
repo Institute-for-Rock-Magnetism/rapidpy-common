@@ -2,19 +2,24 @@ from __future__ import annotations
 
 import ctypes
 from array import array
+import logging
 import math
 import os
 import platform
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from queue import SimpleQueue
+from threading import Thread
 from typing import Callable, Optional
 
-from .af_history import (firing_waveform_requested, mark_firing_start, record_firing_details,
+from .af_history import (firing_observation_active, firing_waveform_requested, mark_firing_start, record_firing_details,
                          retain_firing_adc, retain_firing_dac)
 from .af_readback_guard import AfCommissioningGuard, AfReadbackAbort, AfReadbackGuard
+
+logger = logging.getLogger(__name__)
 
 
 def _find_adwin_btl_folder() -> str:
@@ -145,6 +150,10 @@ class AdwinError(RuntimeError):
     """Raised when ADWIN board operations fail."""
 
 
+class AdwinRampCancelled(AdwinError):
+    """The AF ramp stopped cooperatively."""
+
+
 class _AfReadbackRecoveryError(AdwinError):
     """The verified stop and zero sequence failed after a guard trip."""
 
@@ -204,6 +213,9 @@ class AdwinRampResult:
     down_slope_vps: float
     timestep_s: float
     points_per_period: float
+
+
+AdwinRampObserver = Callable[[str, AdwinRampRequest, AdwinRampResult | None, bool], None]
 
 
 @dataclass(slots=True)
@@ -647,7 +659,41 @@ class AdwinAFController:
 
     def run_ramp(self, request: AdwinRampRequest, timeout_s: float = 90.0,
                  *, should_cancel: Callable[[], bool] | None = None, capture_monitor_peak=False,
-                 guard: AfReadbackGuard | AfCommissioningGuard | None = None) -> AdwinRampResult:
+                 guard: AfReadbackGuard | AfCommissioningGuard | None = None,
+                 observer: AdwinRampObserver | None = None) -> AdwinRampResult:
+        """Run the ramp and deliver optional observer snapshots off the polling thread.
+
+        The observer receives the event, request, result if available, and whether
+        the result contains a full-ramp monitor peak.
+        """
+        options = dict(should_cancel=should_cancel, capture_monitor_peak=capture_monitor_peak, guard=guard)
+        if observer is None:
+            return AdwinAFController._run_ramp(self, request, timeout_s, **options)
+
+        events = SimpleQueue()
+
+        def deliver():
+            for event in iter(events.get, None):
+                try:
+                    observer(*event)
+                except Exception:
+                    logger.exception("ADwin AF ramp observer failed for %s", event[0])
+
+        def observe(event, result=None):
+            events.put((event, replace(request), replace(result) if result is not None else None,
+                        result is not None and capture_monitor_peak))
+
+        try:
+            Thread(target=deliver, name="ADwin AF ramp observer", daemon=True).start()
+        except RuntimeError:
+            logger.exception("Could not start the ADwin AF ramp observer")
+            return AdwinAFController._run_ramp(self, request, timeout_s, **options)
+        try:
+            return AdwinAFController._run_ramp(self, request, timeout_s, observe=observe, **options)
+        finally:
+            events.put(None)
+
+    def _run_ramp(self, request, timeout_s, *, should_cancel, capture_monitor_peak, guard, observe=None):
         self.last_ramp_times = None
         for name in ("slope_up", "slope_down", "sine_freq_hz", "io_rate_hz"):
             value = getattr(request, name)
@@ -665,12 +711,12 @@ class AdwinAFController:
             raise AdwinError("AF ramp requires a supported calibrated/clip mode and non-negative integer hold time.")
         if not math.isfinite(float(timeout_s)) or timeout_s <= 0:
             raise AdwinError("AF ramp timeout must be finite and positive.")
-        if capture_monitor_peak and request.ramp_mode != 3:
-            raise AdwinError("Monitor peak capture requires the fixed-drive clip process.")
+        if capture_monitor_peak and request.ramp_mode not in {2, 3}:
+            raise AdwinError("Monitor peak capture requires calibrated or fixed-drive clip mode.")
         if self.board.ramp_dac_chan not in (1, 2) or not 1 <= self.board.monitor_adc_chan <= 16:
             raise AdwinError("AF requires a configured DAC in 1..2 and ADC in 1..16.")
         if should_cancel is not None and should_cancel():
-            raise AdwinError("ADWIN AF ramp cancelled before initialization.")
+            raise AdwinRampCancelled("ADWIN AF ramp cancelled before initialization.")
         drive_limit = request.ramp_peak_voltage
         if guard is not None:
             drive_limit, ramp_limit = guard.register_limits(request, ramp_limit)
@@ -710,10 +756,12 @@ class AdwinAFController:
 
         start = time.monotonic()
         try:
+            if observe is not None:
+                observe("start")
             time.sleep(0.1)
             while True:
                 if should_cancel is not None and should_cancel():
-                    raise AdwinError("ADWIN AF ramp cancelled while running.")
+                    raise AdwinRampCancelled("ADWIN AF ramp cancelled while running.")
                 time.sleep(0.2)
                 if self.get_par(4) == 7:
                     break
@@ -744,10 +792,13 @@ class AdwinAFController:
             timestep_s=self.get_fpar(6),
             points_per_period=self.get_fpar(7),
         )
-        if capture_monitor_peak or (request.ramp_mode in (2, 3) and firing_waveform_requested(self)):
-            # The process starts at index 1, and advances the counters for the
-            # final zero event without writing that event to the arrays.
-            adc_count = min(1_000_000, in_counter - 2)
+        waveform_requested = request.ramp_mode in (2, 3) and firing_waveform_requested(self)
+        if capture_monitor_peak or waveform_requested:
+            # Guarded and recorded ramps use the firmware's written sample count.
+            # The final zero advances the counter without writing to the array.
+            # Retain the count used by direct callers of the monitor-only API.
+            adc_available = in_counter - 2 if guard is not None or firing_observation_active(self) else result.in_count
+            adc_count = min(1_000_000, adc_available)
             dac_count = min(1_000_000, out_counter - 2)
             if max(in_counter, out_counter) - 2 > 1_000_000:
                 record_firing_details(self, capture_truncated=True)
@@ -755,8 +806,13 @@ class AdwinAFController:
             try:
                 if not valid_timing:
                     raise AdwinError("The AF process returned an invalid sample timestep.")
-                samples = self._read_firing_buffer(31, adc_count)
+                if capture_monitor_peak and not 1 <= adc_available <= 1_000_000:
+                    raise AdwinError("The AF calibration ADC capture has an invalid sample count.")
+                samples = AdwinAFController._read_firing_buffer(self, 31, adc_count)
                 retain_firing_adc(self, samples, result.timestep_s, firmware_peak_v=result.monitor_peak_v)
+                if capture_monitor_peak:
+                    # FPar_4 resets each half-period. Reuse the ADC capture for the peak.
+                    result.monitor_peak_v = max(abs(self.count_to_voltage(value)) for value in samples)
             except Exception as exc:
                 record_firing_details(self, monitor_capture_warning=f"AF monitor capture unavailable: {exc}")
                 if capture_monitor_peak:
@@ -764,19 +820,18 @@ class AdwinAFController:
                     self.clear_all_processes()
                     time.sleep(pauses.after_clear_s)
                     raise
-            if firing_waveform_requested(self) and valid_timing:
+            if waveform_requested and valid_timing:
                 try:
                     retain_firing_dac(self, self._read_firing_buffer(32, dac_count), result.timestep_s)
                 except Exception as exc:
                     record_firing_details(self, drive_capture_warning=f"AF drive capture unavailable: {exc}")
         self._complete_readback_guard(guard, result.monitor_peak_v, result.ramp_peak_v)
-        if capture_monitor_peak:
-            # Calculate the peak over the saved ADC samples instead of relying on FPar_4.
-            result.monitor_peak_v = max(abs(self.count_to_voltage(value)) for value in samples)
 
         self.clear_all_processes()
         time.sleep(pauses.after_clear_s)
         self.last_ramp_times = started_at, ended_at
+        if observe is not None:
+            observe("result", result)
         return result
 
     def _poll_readback_guard(self, guard, elapsed):

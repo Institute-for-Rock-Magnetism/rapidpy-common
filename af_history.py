@@ -700,6 +700,11 @@ def mark_firing_start(controller) -> None:
         observation.utc = datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+def firing_observation_active(controller):
+    observation = _ACTIVE_FIRING.get()
+    return observation is not None and observation.controller is controller
+
+
 def firing_waveform_requested(controller):
     observation = _ACTIVE_FIRING.get()
     return observation is not None and observation.controller is controller and observation.capture_waveform

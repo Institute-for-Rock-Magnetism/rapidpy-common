@@ -13,9 +13,17 @@ import threading
 import uuid
 
 from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, _canonical
+from .vacuum_diagnostic_safety import vacuum_output_evidence
 
 STAGE_FAMILIES = frozenset({'pulse', 'rrm', 'af', 'arm', 'motion', 'acquisition', 'vacuum', 'field_outputs'})
 QUEUE_CHECKS = frozenset({'vacuum_off_verified', 'motors_stopped_verified', 'field_outputs_off_verified'})
+COOLER_TRANSITIONS = {
+    'idle': {'enable_pending'},
+    'enable_pending': {'on', 'off_pending'},
+    'on': {'off_pending'},
+    'off_pending': {'off_pending', 'off'},
+    'off': set(),
+}
 
 
 @dataclass(frozen=True)
@@ -63,26 +71,37 @@ def _verified_hold(record):
         and all(isinstance(reply, str) and reply.strip() for reply in record['raw_acknowledgements']))
 
 
-def _verified_pump_ready(record):
+def _verified_pump_ready(record, profile):
     if not isinstance(record, dict):
         return False
-    evidence = record.get('command_evidence')
     return (record.get('schema') == 'rapidpy.queue_vacuum_phase.v1'
         and record.get('operation') == 'pump_ready'
+        and record.get('station_binding') == profile
         and record.get('pump_enabled') is True and record.get('valve_connected') is False
         and record.get('output_state_acknowledged') is True
         and record.get('safe_state_confirmed') is False and record.get('simulated') is False
-        and isinstance(evidence, list) and len(evidence) == 2
-        and all(isinstance(item, dict) for item in evidence)
-        and [item.get('command') for item in evidence] == ['10V00', '10MFF']
-        and all(isinstance(item.get('reply'), str) and item['reply'].strip() for item in evidence))
+        and vacuum_output_evidence(profile, 'pump_ready', record.get('command_evidence'),
+                                   positive_off=bool(profile.get('mcc_outputs'))))
 
 
 def _verified_vacuum_stage(stage):
     action = stage['plan'].get('action')
+    record, profile = stage['record'], stage['profile']
     return (stage['family'] == 'vacuum' and (
-        (action == 'enable' and _verified_hold(stage['record']))
-        or (action == 'pump_ready' and _verified_pump_ready(stage['record']))))
+        (action == 'enable' and _verified_hold(record)
+         and (not profile.get('mcc_outputs') or (record.get('station_binding') == profile
+             and vacuum_output_evidence(profile, 'enable', record.get('command_evidence')))))
+        or (action == 'pump_ready' and _verified_pump_ready(record, profile))))
+
+
+def verified_mcc_vacuum_off(profile, record):
+    return (isinstance(record, dict) and record.get('schema') == 'rapidpy.queue_vacuum_release.v1'
+            and record.get('station_binding') == profile
+            and record.get('operation') == 'release' and not record.get('error')
+            and record.get('safe_state_confirmed') is True and record.get('simulated') is False
+            and record.get('output_state_acknowledged') is True
+            and record.get('pump_enabled') is False and record.get('valve_connected') is False
+            and vacuum_output_evidence(profile, 'release', record.get('command_evidence'), positive_off=True))
 
 
 def _validate_queue_record(record):
@@ -137,10 +156,31 @@ def validate_queue_state(state):
     if (not isinstance(bindings, dict) or not bindings or set(bindings) - STAGE_FAMILIES
             or any(not isinstance(value, dict) for value in bindings.values())):
         raise ValueError('invalid queue stage bindings')
+    manual = state.get('manual_vacuum_off')
+    if manual is not None:
+        vacuum = bindings.get('vacuum', {})
+        if (not vacuum.get('mcc_outputs') or manual['status'] not in {'pending', 'verified'}
+                or (manual['status'] == 'verified' and not verified_mcc_vacuum_off(vacuum, manual['record']))):
+            raise ValueError('Invalid manual MCC vacuum OFF evidence.')
     count = state['stage_count']
     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
         raise ValueError('invalid queue stage count')
     _head(state['history_head'])
+    cooler = state.get('cooler')
+    wiring = state['profile'].get('resources', {}).get('af_cooler')
+    if wiring is not None or cooler is not None:
+        if (not isinstance(wiring, list) or len(wiring) != 3
+                or any(type(value) is not int or value < 0 for value in wiring)
+                or not isinstance(cooler, dict) or cooler.get('phase') not in COOLER_TRANSITIONS):
+            raise ValueError('Invalid original queue cooler binding or state.')
+        phase = cooler['phase']
+        on, off = cooler.get('on_readback'), cooler.get('off_readback')
+        if (type(on) not in (int, type(None)) or type(off) not in (int, type(None))
+                or on not in (None, 1) or off not in (None, 0)
+                or (phase == 'on' and on != 1) or (phase in {'idle', 'enable_pending'} and on is not None)
+                or (phase == 'off') != (off == 0)
+                or (state['status'] == 'verified' and phase not in {'idle', 'off'})):
+            raise ValueError('The original queue cooler OFF readback is required for safe settlement.')
     settlement = {}
     if state['status'] == 'verified':
         record = state['record']
@@ -170,6 +210,9 @@ def validate_queue_state(state):
         if (not isinstance(record, dict) or record.get('safe_state_confirmed') is not True
                 or record.get('simulated') is not False or state['history_head'] is None):
             raise ValueError('queue stage lacks verified physical evidence')
+        if (stage['family'] == 'vacuum' and stage['profile'].get('mcc_outputs')
+                and not verified_mcc_vacuum_off(stage['profile'], record)):
+            raise ValueError('queue MCC vacuum release lacks verified original output evidence')
     if stage['status'] == 'held' and (not _verified_vacuum_stage(stage) or state['history_head'] is None):
         raise ValueError('queue vacuum hold lacks native acknowledgement evidence')
     if stage['status'] == 'aborted':
@@ -219,25 +262,15 @@ def _validate_restart_shutdown(stage, profile):
             or vacuum['station_binding'] != bindings['vacuum']
             or vacuum['valve_connected'] is not False or vacuum['pump_enabled'] is not False
             or vacuum['output_state_acknowledged'] is not True
-            or vacuum['error'] or not restart_vacuum_off_acknowledged(vacuum['command_evidence'])):
+            or vacuum['error'] or not vacuum_output_evidence(
+                bindings['vacuum'], 'release', vacuum['command_evidence'], positive_off=True)):
         raise ValueError('Restart abort requires confirmed support, clearance, cutoff, OFF and transport closure.')
     _token(record['record_id'])
 
 
 def restart_vacuum_off_acknowledged(commands):
     """Require known positive confirmations or explicit OFF state replies."""
-    if not isinstance(commands, (list, tuple)) or len(commands) != 2:
-        return False
-    expected = (('10V00', {'ACK', 'CLOSED', 'VALVE CLOSED'}),
-                ('10M00', {'ACK', 'OFF', 'MOTOR OFF', 'PUMP OFF'}))
-    for item, (command, replies) in zip(commands, expected):
-        if (not isinstance(item, dict) or item.get('command') != command
-                or not isinstance(item.get('reply'), str)):
-            return False
-        reply = ' '.join(item['reply'].upper().replace('-', ' ').split())
-        if reply not in replies:
-            return False
-    return True
+    return vacuum_output_evidence({'port': True}, 'release', commands, positive_off=True)
 
 
 class QueueSafetyStore(HardwareSafetyStore):
@@ -247,6 +280,8 @@ class QueueSafetyStore(HardwareSafetyStore):
             plan=plan, profile=profile, sample_id='', run_id=run_id,
             started_at=datetime.now(timezone.utc).isoformat(), record=None,
             stage=None, stage_count=0, history_head=None)
+        if 'af_cooler' in profile.get('resources', {}):
+            state['cooler'] = dict(phase='idle')
         validate_queue_state(state)
         with self._locked():
             if self.pending():
@@ -259,6 +294,21 @@ class QueueSafetyStore(HardwareSafetyStore):
         if not state or state['family'] != 'queue' or state['token'] != token:
             raise HardwareSafetyError('Stale queue ownership token.')
         return state
+
+    def _record_cooler(self, token, wiring, phase, *, readback=None):
+        with self._locked():
+            state = self._queue(token)
+            cooler = state.get('cooler')
+            if (cooler is None or state['profile']['resources']['af_cooler'] != wiring
+                    or phase not in COOLER_TRANSITIONS[cooler['phase']]):
+                raise HardwareSafetyError('The original queue cooler state or MCC binding has changed.')
+            if phase in {'on', 'off'}:
+                cooler[phase + '_readback'] = readback
+            elif readback is not None:
+                raise HardwareSafetyError('Only a completed cooler command may record readback.')
+            cooler.update(phase=phase, timestamp_iso=datetime.now(timezone.utc).isoformat())
+            validate_queue_state(state)
+            self._write(state)
 
     def begin_stage(self, token, family, plan, profile, *, sample_id='', run_id=''):
         plan, profile = _snapshot(plan), _snapshot(profile)
@@ -432,6 +482,32 @@ class QueueSafetyStore(HardwareSafetyStore):
             validate_queue_state(state)
             self._write(state)
 
+    def record_manual_vacuum_off(self, token, binding, record=None):
+        """Journal a panel OFF under the exclusive station lease."""
+        with self._locked():
+            state = self._queue(token)
+            profile = state['profile']
+            vacuum = profile['stage_profiles'].get('vacuum', {})
+            if (profile.get('helper') != 'rapid_main_queue' or not binding.get('mcc_outputs')
+                    or profile.get('resources', {}).get('vacuum') != binding
+                    or any(vacuum.get(key) != value for key, value in binding.items())):
+                raise HardwareSafetyError('Restore the original queue vacuum wiring before switching outputs OFF.')
+            if record is None:
+                self.verify_history(state, latest_only=True)
+                state['manual_vacuum_off'] = dict(status='pending', record=None)
+            else:
+                if state.get('manual_vacuum_off', {}).get('status') != 'pending':
+                    raise HardwareSafetyError('Journal the manual vacuum OFF before recording evidence.')
+                snapshot = _record_snapshot(record)
+                verified = verified_mcc_vacuum_off(vacuum, snapshot)
+                state['manual_vacuum_off'] = dict(status='verified' if verified else 'pending', record=snapshot)
+                stage = state['stage']
+                if verified and stage and stage['family'] == 'vacuum' and stage['status'] in {'pending', 'held'}:
+                    stage.update(status='verified', record=snapshot)
+                    state['history_head'] = self._publish_event(state, stage)
+            validate_queue_state(state)
+            self._write(state)
+
     def finish_queue(self, token, profile, record):
         snapshot = _record_snapshot(record)
         try:
@@ -597,6 +673,12 @@ class QueueStageStore:
     def finish(self, token, profile, record):
         self._owned()
         self.session.store.finish_stage(self.session.token, token, profile, record)
+
+    def record_cooler(self, wiring, phase, *, readback=None):
+        self._owned()
+        if self.session.is_recovery and phase in {'enable_pending', 'on'}:
+            raise HardwareSafetyError('Queue recovery may only turn the original cooler off.')
+        self.session.store._record_cooler(self.session.token, wiring, phase, readback=readback)
 
     def pending(self, profile=None):
         state = self.session.store._queue(self.session.token)
