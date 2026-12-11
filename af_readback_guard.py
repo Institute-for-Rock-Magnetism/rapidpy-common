@@ -9,6 +9,8 @@ from pathlib import Path
 from statistics import median
 from threading import Lock
 
+from .af_relay_settings import station_relay_masks, valid_relay_masks
+
 
 _RATIO_DRIFT_TOLERANCE = .30
 
@@ -188,8 +190,11 @@ def accepted_guard(config, coil, frequency_hz, *, session=None):
         cap = config.get(f"{coil}_ramp_max_v", 0)
         if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not 0 < cap <= 10:
             raise ValueError(f"{commissioning_warning(coil)}. Configure a DAC voltage limit in (0, 10] V.")
-        wiring = tuple(config.get(key) for key in ("board", "ramp_dac_chan", "monitor_adc_chan",
-                                                   "axial_relay_bit", "transverse_relay_bit"))
+        masks = station_relay_masks(config)
+        if not valid_relay_masks(*masks):
+            raise ValueError("Commissioning requires distinct AF relay masks in 1..63.")
+        wiring = (int(config.get("board") or 1), config.get("ramp_dac_chan", 1),
+                  config.get("monitor_adc_chan"), *masks)
         return AfCommissioningGuard(coil, frequency_hz, cap, session, wiring)
     try:
         curve = [(0., 0., 0.), *_drive_calibration_points(points)]
@@ -220,9 +225,12 @@ def load_guard_station(board):
     """Match standalone tuning to the configured station wiring before arming."""
     try:
         cfg = json.loads(station_config_path().read_text(encoding="utf-8"))["af_demag"]
+        masks = station_relay_masks(cfg)
+        if not valid_relay_masks(*masks):
+            raise ValueError("Station AF relay masks must be distinct integer output words in 1..63.")
         if (int(cfg.get("board") or 1), cfg.get("ramp_dac_chan", 1), cfg.get("monitor_adc_chan"),
-                cfg.get("axial_relay_bit"), cfg.get("transverse_relay_bit")) != (
-                board.board_num, board.ramp_dac_chan, board.monitor_adc_chan, board.axial_relay_bit, board.trans_relay_bit):
+                *masks) != (
+                board.board_num, board.ramp_dac_chan, board.monitor_adc_chan, board.axial_relay_mask, board.trans_relay_mask):
             raise ValueError("AF Tuner board, DAC, ADC and coil relays must match the station settings.")
         return cfg
     except (OSError, KeyError, TypeError, AttributeError) as exc:
@@ -253,8 +261,10 @@ def commissioning_drive_calibration(firings):
                 or record.get("peak_source") != "adc_samples" or record.get("drive_peak_source") != "dac_command_samples"
                 or record.get("capture_truncated") or record.get("readback_diagnostics", {}).get("clipped")):
             raise ValueError("Use completed physical commissioning firings with full, unrailed ADC and DAC captures.")
+        if not valid_relay_masks(record.get("axial_relay_mask"), record.get("transverse_relay_mask")):
+            raise ValueError("Commissioning records must include the current AF relay masks.")
         binding = tuple(record[key] for key in ("coil", "board", "process", "process_file", "boot_file", "firmware_version",
-                                                "ramp_dac_chan", "monitor_adc_chan", "axial_relay_bit", "transverse_relay_bit"))
+                                                "ramp_dac_chan", "monitor_adc_chan", "axial_relay_mask", "transverse_relay_mask"))
         hz = float(record["ramp"]["sine_freq_hz"])
         if not math.isfinite(hz) or hz <= 0:
             raise ValueError("Commissioning records require a positive frequency.")

@@ -19,6 +19,7 @@ from typing import Callable, Optional
 from .af_history import (firing_observation_active, firing_waveform_requested, mark_firing_start, record_firing_details,
                          retain_firing_adc, retain_firing_dac)
 from .af_readback_guard import AfCommissioningGuard, AfReadbackAbort, AfReadbackGuard
+from .af_relay_settings import AXIAL_RELAY_MASK, TRANSVERSE_RELAY_MASK, valid_relay_masks
 
 
 def default_sineout_process_file() -> str:
@@ -201,8 +202,15 @@ class AdwinBoardConfig:
     ramp_dac_chan: int = 1
     monitor_adc_chan: int = 1
     process_num: int = 1
-    axial_relay_bit: int = 0
-    trans_relay_bit: int = 1
+    axial_relay_mask: int = AXIAL_RELAY_MASK
+    trans_relay_mask: int = TRANSVERSE_RELAY_MASK
+
+    def __post_init__(self) -> None:
+        self.validate_relay_masks()
+
+    def validate_relay_masks(self) -> None:
+        if not valid_relay_masks(self.axial_relay_mask, self.trans_relay_mask):
+            raise AdwinError("AF relay masks must be distinct integer output words in 1..63.")
 
 
 @dataclass(slots=True)
@@ -427,7 +435,6 @@ class AdwinAFController:
         self.board = board or AdwinBoardConfig()
         self.limits = limits or AdwinCoilLimits()
         self._dll = _AdwinDll()
-        self._last_digout_bit: int = -1
 
     @property
     def _dev(self) -> int:
@@ -581,7 +588,6 @@ class AdwinAFController:
                 )
             raise AdwinError(f"Set_Digout({value}, dev={self._dev}) failed with code {ret}.")
         self._raise_if_error(f"Set_Digout({value}, dev={self._dev})", raw_return=ret)
-        self._last_digout_bit = int(value)
 
     def get_digout(self) -> int:
         value = int(self._dll.Get_Digout(self._dev))
@@ -643,32 +649,13 @@ class AdwinAFController:
         )
         return array("H", buffer)
 
-    def calc_digout_bit(self, chan_num: int, set_high: bool, one_chan_on: bool = True) -> int:
-        if chan_num < 0 or chan_num > 5:
-            raise AdwinError(f"Digital channel {chan_num} is out of supported range 0..5.")
-
-        bit_value = (2 ** int(chan_num)) if set_high else 0
-        if one_chan_on:
-            return bit_value
-
-        last_value = self._last_digout_bit
-        if not (0 <= last_value <= 63):
-            last_value = self.get_digout()
-
-        for bit in range(6):
-            if bit == int(chan_num):
-                continue
-            if ((last_value // (2**bit)) % 2) == 1:
-                bit_value += 2**bit
-
-        return bit_value
-
     def set_af_relays(self, active_coil: str, one_chan_on: bool = True) -> int:
+        """Select an exclusive AF relay mask, retaining the old call signature."""
         key = active_coil.strip().lower()
         if key == "axial":
-            chan = int(self.board.axial_relay_bit)
+            mask = self.board.axial_relay_mask
         elif key == "transverse":
-            chan = int(self.board.trans_relay_bit)
+            mask = self.board.trans_relay_mask
         elif key in {"none", "off", ""}:
             self.boot_board()
             self.set_digout(0)
@@ -678,13 +665,13 @@ class AdwinAFController:
         else:
             raise AdwinError(f"Unsupported coil {active_coil!r}; expected axial/transverse.")
 
+        self.board.validate_relay_masks()
         self.boot_board()
-        bit_value = self.calc_digout_bit(chan, set_high=True, one_chan_on=one_chan_on)
-        self.set_digout(bit_value)
+        self.set_digout(mask)
         time.sleep(1.0)
-        if self.get_digout() != bit_value:
+        if self.get_digout() != mask:
             raise AdwinError("Selected AF coil relay readback did not match.")
-        return bit_value
+        return mask
 
     def _coil_limits(self, coil: str) -> tuple[float, float]:
         key = coil.strip().lower()

@@ -12,6 +12,7 @@ import os
 import threading
 import uuid
 
+from .af_relay_settings import RELAY_WIRING_CHANGED, has_legacy_relay_profile
 from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, _canonical
 from .vacuum_diagnostic_safety import vacuum_output_evidence
 
@@ -688,5 +689,7 @@ class QueueStageStore:
         if not stage or stage['status'] in {'verified', 'held'}:
             return None
         if profile is not None and _canonical(profile) != _canonical(stage['profile']):
+            if has_legacy_relay_profile(stage['profile']):
+                raise HardwareSafetyError(RELAY_WIRING_CHANGED)
             raise HardwareSafetyError('Restore the original queue stage wiring/calibration before recovery.')
         return _snapshot(stage)

@@ -28,6 +28,8 @@ from time import sleep
 from typing import Callable, Sequence
 from uuid import uuid4
 
+from .af_relay_settings import station_relay_masks
+
 
 _LOG = logging.getLogger(__name__)
 _VERSION = 2
@@ -117,8 +119,7 @@ def _standalone_calibration(metadata: dict, path: Path) -> dict | None:
         coil = metadata["coil"]
         if (int(config.get("board") or 1) != metadata["board"]
                 or config.get("monitor_adc_chan") != metadata["monitor_adc_chan"]
-                or config.get("axial_relay_bit") != metadata["axial_relay_bit"]
-                or config.get("transverse_relay_bit") != metadata["transverse_relay_bit"]
+                or station_relay_masks(config) != (metadata["axial_relay_mask"], metadata["transverse_relay_mask"])
                 or not config.get(f"{coil}_calibrated")
                 or not math.isclose(float(config[f"{coil}_frequency_hz"]), metadata["ramp"]["sine_freq_hz"], rel_tol=1e-6)):
             return None
@@ -782,7 +783,7 @@ def run_observed(controller, method, request, *, source, operation, warning=None
                     boot_file=board.boot_file, firmware_version=firmware_version or None,
                     monitor_adc_chan=getattr(request, "adc_chan", board.monitor_adc_chan),
                     ramp_dac_chan=getattr(request, "dac_chan", board.ramp_dac_chan),
-                    axial_relay_bit=board.axial_relay_bit, transverse_relay_bit=board.trans_relay_bit,
+                    axial_relay_mask=board.axial_relay_mask, transverse_relay_mask=board.trans_relay_mask,
                     commanded_peak_mT=commanded_peak_mT, calibration=calibration() if callable(calibration) else calibration,
                     chain="ADwin loopback" if source == "adwin_comms" and request.active_coil == "off" else "coil firing",
                     simulated=context.get("simulated", False),

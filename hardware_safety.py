@@ -14,6 +14,8 @@ from pathlib import Path
 import threading
 import uuid
 
+from .af_relay_settings import RELAY_WIRING_CHANGED, has_legacy_relay_profile
+
 
 class HardwareSafetyError(RuntimeError):
     pass
@@ -167,6 +169,8 @@ class HardwareSafetyStore:
         with self._locked():
             prior = self.read()
             if prior and prior["status"] == "pending":
+                if has_legacy_relay_profile(prior["profile"]):
+                    raise HardwareSafetyError(RELAY_WIRING_CHANGED)
                 raise HardwareSafetyError("An unfinished hardware treatment requires verified recovery.")
             token = uuid.uuid4().hex
             self._write(dict(schema=self.schema, status="pending", family=family, token=token,
@@ -183,6 +187,8 @@ class HardwareSafetyStore:
             if state['family'] == 'queue':
                 raise HardwareSafetyError('Queue ownership must be completed through its coordinator after all participating outputs are verified.')
             if _canonical(state["profile"]) != _canonical(profile):
+                if has_legacy_relay_profile(state["profile"]):
+                    raise HardwareSafetyError(RELAY_WIRING_CHANGED)
                 raise HardwareSafetyError("Station wiring/calibration changed; the original station must be recovered.")
             state["record"] = snapshot
             # Strict booleans prevent truthy strings/mocks from clearing it.
@@ -218,5 +224,7 @@ class HardwareSafetyStore:
         if not state or state["status"] == "verified":
             return None
         if profile is not None and _canonical(state["profile"]) != _canonical(profile):
+            if has_legacy_relay_profile(state["profile"]):
+                raise HardwareSafetyError(RELAY_WIRING_CHANGED)
             raise HardwareSafetyError("Station wiring/calibration changed; restore the latched station profile before recovery.")
         return state
