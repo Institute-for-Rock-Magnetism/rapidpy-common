@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
+from .af_history import mark_firing_start, retain_firing_adc
+
 
 def _find_adwin_btl_folder() -> str:
     """Try to locate the ADwin BTL folder from the Windows registry.
@@ -689,6 +691,7 @@ class AdwinAFController:
 
         time.sleep(pauses.init_to_run_s)
         started_at = datetime.now()
+        mark_firing_start(self)
         ret = int(self._dll.ADB_Start(self.board.process_num, self._dev))
         if ret != 0:
             raise AdwinError(f"Start_Process({self.board.process_num}) failed with code {ret}.")
@@ -725,13 +728,13 @@ class AdwinAFController:
             points_per_period=self.get_fpar(7),
         )
         if capture_monitor_peak:
-            # FPar_4 is reset at the end of each half-period by sineout.bas.
-            # Use the clip process's saved ADC waveform for the full-ramp peak.
+            # Calculate the peak over the saved ADC samples instead of relying on FPar_4.
             if not 1 <= result.in_count <= 1_000_000:
                 raise AdwinError("The AF calibration ADC capture has an invalid sample count.")
             samples = self.get_data_long(31, 1, result.in_count)
             if len(samples) != result.in_count:
                 raise AdwinError("The AF calibration ADC capture is incomplete.")
+            retain_firing_adc(self, samples, result.timestep_s, firmware_peak_v=result.monitor_peak_v)
             result.monitor_peak_v = max(abs(self.count_to_voltage(value)) for value in samples)
 
         self.clear_all_processes()
@@ -786,6 +789,7 @@ class AdwinAFController:
         self.set_par(37, max(1, int(request.ramp_down_periods)))
         self.set_par(38, 1)  # ramp down using number of periods
 
+        mark_firing_start(self)
         ret = int(self._dll.ADB_Start(self.board.process_num, self._dev))
         if ret != 0:
             raise AdwinError(f"Start_Process({self.board.process_num}) failed with code {ret}.")
@@ -820,6 +824,7 @@ class AdwinAFController:
         raw_dac = self.get_data_long(32, 1, capture_count)
         if len(raw_adc) != capture_count or len(raw_dac) != capture_count:
             raise AdwinError("Dense capture returned incomplete input/output arrays.")
+        retain_firing_adc(self, raw_adc, timestep_s)
 
         steady_start_idx = min(max(up_count - 1, 0), capture_count)
         steady_stop_idx = min(max(down_start - 1, steady_start_idx), capture_count)
