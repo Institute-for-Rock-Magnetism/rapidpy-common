@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from array import array
+import logging
 import math
 import os
 import platform
@@ -10,11 +11,15 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from queue import SimpleQueue
+from threading import Thread
 from typing import Callable, Optional
 
 from .af_history import (firing_observation_active, firing_waveform_requested, mark_firing_start, record_firing_details,
                          retain_firing_adc, retain_firing_dac)
 from .af_readback_guard import AfCommissioningGuard, AfReadbackAbort, AfReadbackGuard
+
+logger = logging.getLogger(__name__)
 
 
 def _find_adwin_btl_folder() -> str:
@@ -656,21 +661,39 @@ class AdwinAFController:
                  *, should_cancel: Callable[[], bool] | None = None, capture_monitor_peak=False,
                  guard: AfReadbackGuard | AfCommissioningGuard | None = None,
                  observer: AdwinRampObserver | None = None) -> AdwinRampResult:
-        """Run the ramp and optionally send snapshots to a nonblocking observer.
+        """Run the ramp and deliver optional observer snapshots off the polling thread.
 
         The observer receives the event, request, result if available, and whether
         the result contains a full-ramp monitor peak.
         """
-        def observe(event: str, result: AdwinRampResult | None = None) -> None:
-            if observer is None:
-                return
-            try:
-                observer(event, replace(request), replace(result) if result is not None else None,
-                         result is not None and capture_monitor_peak)
-            except Exception:
-                # Display telemetry must not affect ramp completion or recovery.
-                pass
+        options = dict(should_cancel=should_cancel, capture_monitor_peak=capture_monitor_peak, guard=guard)
+        if observer is None:
+            return AdwinAFController._run_ramp(self, request, timeout_s, **options)
 
+        events = SimpleQueue()
+
+        def deliver():
+            for event in iter(events.get, None):
+                try:
+                    observer(*event)
+                except Exception:
+                    logger.exception("ADwin AF ramp observer failed for %s", event[0])
+
+        def observe(event, result=None):
+            events.put((event, replace(request), replace(result) if result is not None else None,
+                        result is not None and capture_monitor_peak))
+
+        try:
+            Thread(target=deliver, name="ADwin AF ramp observer", daemon=True).start()
+        except RuntimeError:
+            logger.exception("Could not start the ADwin AF ramp observer")
+            return AdwinAFController._run_ramp(self, request, timeout_s, **options)
+        try:
+            return AdwinAFController._run_ramp(self, request, timeout_s, observe=observe, **options)
+        finally:
+            events.put(None)
+
+    def _run_ramp(self, request, timeout_s, *, should_cancel, capture_monitor_peak, guard, observe=None):
         self.last_ramp_times = None
         for name in ("slope_up", "slope_down", "sine_freq_hz", "io_rate_hz"):
             value = getattr(request, name)
@@ -733,7 +756,8 @@ class AdwinAFController:
 
         start = time.monotonic()
         try:
-            observe("start")
+            if observe is not None:
+                observe("start")
             time.sleep(0.1)
             while True:
                 if should_cancel is not None and should_cancel():
@@ -806,7 +830,8 @@ class AdwinAFController:
         self.clear_all_processes()
         time.sleep(pauses.after_clear_s)
         self.last_ramp_times = started_at, ended_at
-        observe("result", result)
+        if observe is not None:
+            observe("result", result)
         return result
 
     def _poll_readback_guard(self, guard, elapsed):
