@@ -1,4 +1,4 @@
-"""Accepted AF drive transfer and the host-side readback plausibility check."""
+"""AF drive limits, commissioning observations and calibrated readback checks."""
 
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -7,6 +7,10 @@ import math
 import os
 from pathlib import Path
 from statistics import median
+from threading import Lock
+
+
+_RATIO_DRIFT_TOLERANCE = .30
 
 
 def station_config_path():
@@ -22,6 +26,91 @@ class AfReadbackAbort(RuntimeError):
     """A plausibility trip after verified output recovery."""
 
 
+def commissioning_warning(coil):
+    return f"WARNING  Readback guard in commissioning mode: no accepted drive calibration for {coil}"
+
+
+class AfCommissioningSession:
+    """Keep acknowledgement and early transfer ratios in memory for one app session."""
+
+    def __init__(self, notice=None):
+        self.acknowledged = False
+        self.notice = notice
+        self._ratios = {}
+        self._announced = set()
+        self._lock = Lock()
+
+    def acknowledge(self):
+        self.acknowledged = True
+
+    def announce(self, message):
+        with self._lock:
+            if message in self._announced:
+                return
+            self._announced.add(message)
+        if self.notice is not None:
+            self.notice(message)
+
+    def observe(self, key, ratio, *, seed=True):
+        with self._lock:
+            baseline = self._ratios.setdefault(key, [])
+            if baseline:
+                reference = median(baseline)
+                if abs(ratio / reference - 1) > _RATIO_DRIFT_TOLERANCE:
+                    return (f"AF commissioning ratio drift for {key[0]} at {key[1]:g} Hz: "
+                            f"monitor/DAC is {ratio:.3g}, early firing baseline {reference:.3g}.")
+            if seed and len(baseline) < 3:
+                baseline.append(ratio)
+        return None
+
+
+@dataclass(frozen=True)
+class AfCommissioningGuard:
+    coil: str
+    frequency_hz: float
+    cap_v: float
+    session: AfCommissioningSession | None
+    wiring: tuple
+
+    mode = "commissioning"
+    enabled = False
+
+    def require_acknowledgement(self, confirm=None):
+        message = commissioning_warning(self.coil)
+        if self.session is not None:
+            self.session.announce(message)
+            if self.session.acknowledged:
+                return
+            if confirm is not None and confirm(message):
+                self.session.acknowledge()
+                return
+        raise ValueError(message)
+
+    def register_limits(self, request, configured_max_v):
+        self.require_acknowledgement()
+        if not math.isfinite(configured_max_v) or not 0 < configured_max_v <= 10:
+            raise ValueError("AF requires a configured DAC voltage limit in (0, 10] V.")
+        if request.active_coil != self.coil or not math.isclose(request.sine_freq_hz, self.frequency_hz, rel_tol=1e-6):
+            raise ValueError("AF commissioning guard must match the requested coil and frequency.")
+        limit = min(self.cap_v, configured_max_v)
+        if request.ramp_peak_voltage > limit:
+            raise ValueError(f"AF drive exceeds the {self.coil} DAC limit of {limit:g} V.")
+        return request.ramp_peak_voltage, limit
+
+    def observe_peak(self, monitor_v, drive_v):
+        floor_v = 10 * 20 / 65536
+        if not math.isfinite(drive_v) or not floor_v <= drive_v < 10 or not math.isfinite(monitor_v) or monitor_v < 0:
+            return None
+        key = (self.coil, self.frequency_hz, self.wiring)
+        if monitor_v < floor_v or monitor_v >= 32767 * 20 / 65536:
+            # A dead or railed monitor can show drift but cannot seed the baseline.
+            return self.session.observe(key, monitor_v / drive_v, seed=False)
+        return self.session.observe(key, monitor_v / drive_v)
+
+    def evidence(self):
+        return dict(drive_cap_v=self.cap_v, enabled=False, ratio_drift_tolerance=_RATIO_DRIFT_TOLERANCE)
+
+
 @dataclass(frozen=True)
 class AfReadbackGuard:
     drive_v: tuple[float, ...]
@@ -32,6 +121,8 @@ class AfReadbackGuard:
     settle_s: float
     enabled: bool
     source: str
+
+    mode = "calibrated"
 
     def register_limits(self, request, configured_max_v):
         # Legacy firmware increments before checking its limits. Reserve two
@@ -74,35 +165,35 @@ class AfReadbackGuard:
                         zip(self.drive_v, self.monitor_v, self.field_mT)))
 
 
-def accepted_guard(config, coil, frequency_hz):
-    """Build from station settings, including the independently accepted 908A transfer."""
+def accepted_guard(config, coil, frequency_hz, *, session=None):
+    """Use the accepted 908A transfer when present, otherwise the station DAC limit."""
     source = config.get("calibration_source", "")
-    missing = f"Accepted {coil} AF DAC/monitor/field calibration is required at {frequency_hz:g} Hz."
     if (not math.isfinite(frequency_hz) or frequency_hz <= 0
             or coil not in {"axial", "transverse"} or config.get("enabled") is not True
-            or str(config.get("system", "")).upper() != "ADWIN"
-            or not isinstance(source, str) or not source.strip() or config.get(f"{coil}_calibrated") is not True):
-        raise ValueError(missing)
+            or str(config.get("system", "")).upper() != "ADWIN"):
+        raise ValueError("AF requires an enabled ADwin station, a supported coil and a positive frequency.")
+    points = None
+    if isinstance(source, str) and source.strip() and config.get(f"{coil}_calibrated") is True:
+        try:
+            points = config.get(f"{coil}_drive_calibration") if math.isclose(
+                float(config.get(f"{coil}_frequency_hz", 0)), frequency_hz, rel_tol=1e-6) else None
+            if points in (None, [], ()):
+                for hz, curve in config.get(f"{coil}_drive_calibration_by_hz", {}).items():
+                    if math.isclose(float(hz), frequency_hz, rel_tol=1e-6):
+                        points = curve
+                        break
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid accepted {coil} AF drive calibration frequency settings.") from exc
+    if points in (None, [], ()):
+        cap = config.get(f"{coil}_ramp_max_v", 0)
+        if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not 0 < cap <= 10:
+            raise ValueError(f"{commissioning_warning(coil)}. Configure a DAC voltage limit in (0, 10] V.")
+        wiring = tuple(config.get(key) for key in ("board", "ramp_dac_chan", "monitor_adc_chan",
+                                                   "axial_relay_bit", "transverse_relay_bit"))
+        return AfCommissioningGuard(coil, frequency_hz, cap, session, wiring)
     try:
-        points = config.get(f"{coil}_drive_calibration") if math.isclose(
-            float(config.get(f"{coil}_frequency_hz", 0)), frequency_hz, rel_tol=1e-6) else None
-        if not points:
-            for hz, curve in config.get(f"{coil}_drive_calibration_by_hz", {}).items():
-                if math.isclose(float(hz), frequency_hz, rel_tol=1e-6):
-                    points = curve
-                    break
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid accepted {coil} AF drive calibration frequency settings.") from exc
-    if not points:
-        raise ValueError(missing)
-    try:
-        curve = [(0., 0., 0.), *(tuple(map(float, row)) for row in points)]
-        if (len(curve) < 3 or any(len(row) != 3 or not all(map(math.isfinite, row)) for row in curve)
-                or any(any(a >= b for a, b in zip(previous, row)) for previous, row in zip(curve, curve[1:]))):
-            raise ValueError("DAC, monitor and field columns must strictly increase from zero.")
+        curve = [(0., 0., 0.), *_drive_calibration_points(points)]
         drive, monitor, field = zip(*curve)
-        if drive[-1] > 10 or monitor[-1] > 10:
-            raise ValueError("Calibration exceeds the ADwin voltage range.")
         field_cap = float(config[f"{coil}_max_mT"])
         margin = float(config.get("guard_drive_margin", 1.0))
         window = float(config.get("guard_settle_s", .1))
@@ -126,16 +217,56 @@ def accepted_guard(config, coil, frequency_hz):
 
 
 def load_guard_station(board):
-    """Match standalone tuning to the accepted station wiring before arming."""
+    """Match standalone tuning to the configured station wiring before arming."""
     try:
         cfg = json.loads(station_config_path().read_text(encoding="utf-8"))["af_demag"]
         if (int(cfg.get("board") or 1), cfg.get("ramp_dac_chan", 1), cfg.get("monitor_adc_chan"),
                 cfg.get("axial_relay_bit"), cfg.get("transverse_relay_bit")) != (
                 board.board_num, board.ramp_dac_chan, board.monitor_adc_chan, board.axial_relay_bit, board.trans_relay_bit):
-            raise ValueError("AF Tuner board, DAC, ADC and coil relays must match the accepted station settings.")
+            raise ValueError("AF Tuner board, DAC, ADC and coil relays must match the station settings.")
         return cfg
-    except (OSError, KeyError, TypeError) as exc:
-        raise ValueError("AF Tuner requires accepted AF drive calibration in the station settings.") from exc
+    except (OSError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("AF Tuner requires station settings with AF wiring and DAC voltage limits.") from exc
+
+
+def _drive_calibration_points(points):
+    curve = [(0., 0., 0.), *(tuple(map(float, row)) for row in points)]
+    if (len(curve) < 3 or any(len(row) != 3 or not all(map(math.isfinite, row)) for row in curve)
+            or any(any(a >= b for a, b in zip(previous, row)) for previous, row in zip(curve, curve[1:]))):
+        raise ValueError("DAC, monitor and field columns must strictly increase from zero.")
+    if any(value > 10 for value in curve[-1][:2]):
+        raise ValueError("Calibration exceeds the ADwin voltage range.")
+    return curve[1:]
+
+
+def commissioning_drive_calibration(firings):
+    """Build reviewable DAC/monitor/908A triples from (history metadata, signed mT) pairs.
+
+    Use None for mT to use the peak already attached to the history record.
+    """
+    points = []
+    station = frequency = None
+    for record, peak_mT in firings:
+        if (record.get("guard_mode") != "commissioning" or record.get("outcome") != "ok"
+                or record.get("simulated") is not False or record.get("chain") != "coil firing"
+                or record.get("coil") not in {"axial", "transverse"}
+                or record.get("peak_source") != "adc_samples" or record.get("drive_peak_source") != "dac_command_samples"
+                or record.get("capture_truncated") or record.get("readback_diagnostics", {}).get("clipped")):
+            raise ValueError("Use completed physical commissioning firings with full, unrailed ADC and DAC captures.")
+        binding = tuple(record[key] for key in ("coil", "board", "process", "process_file", "boot_file", "firmware_version",
+                                                "ramp_dac_chan", "monitor_adc_chan", "axial_relay_bit", "transverse_relay_bit"))
+        hz = float(record["ramp"]["sine_freq_hz"])
+        if not math.isfinite(hz) or hz <= 0:
+            raise ValueError("Commissioning records require a positive frequency.")
+        if station is None:
+            station, frequency = binding, hz
+        elif station != binding or not math.isclose(frequency, hz, rel_tol=1e-6):
+            raise ValueError("Combine firings from one coil, wiring, firmware and frequency.")
+        peak = record.get("gaussmeter_peak_mT") if peak_mT is None else peak_mT
+        if peak is None:
+            raise ValueError("A paired 908A peak is required for each commissioning firing.")
+        points.append((float(record["drive_peak_v"]), float(record["measured_peak_v"]), abs(float(peak))))
+    return [list(point) for point in _drive_calibration_points(sorted(points))]
 
 
 def simulate_guarded_peak(guard, drive_v, *, monitor_scale=1.0):

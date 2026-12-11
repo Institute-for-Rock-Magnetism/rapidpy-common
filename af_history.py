@@ -724,9 +724,10 @@ def _submit(observation) -> None:
 def run_observed(controller, method, request, *, source, operation, warning=None, firmware_version=None,
                  calibration=None, commanded_peak_mT=None, capture_waveform=False, **options):
     """Observe a controller call. A calibration factory is evaluated after the ramp."""
-    if os.environ.get("RAPID_AF_HISTORY_DISABLED") == "1":
+    commissioning = getattr(options.get("guard"), "mode", None) == "commissioning"
+    if os.environ.get("RAPID_AF_HISTORY_DISABLED") == "1" and not commissioning:
         return method(request, **options)
-    observation = _FiringObservation(controller, request, {}, warning, capture_waveform=capture_waveform)
+    observation = _FiringObservation(controller, request, {}, warning, capture_waveform=capture_waveform or commissioning)
     token = _ACTIVE_FIRING.set(observation)
     result = error = None
     try:
@@ -747,7 +748,7 @@ def run_observed(controller, method, request, *, source, operation, warning=None
                 cancelled = (isinstance(error, (AfReadbackAbort, InterruptedError)) or "cancelled" in message
                              or "stopped by user" in message) and "stop failed" not in message
                 observed = observation.metadata
-                for key in ("monitor_capture_warning", "drive_capture_warning"):
+                for key in ("monitor_capture_warning", "drive_capture_warning", "guard_warning"):
                     if key in observed:
                         _warn(warning, observed[key])
                 peak_v = _finite(getattr(result, "monitor_peak_v", observed.get("guard_monitor_peak_v")))

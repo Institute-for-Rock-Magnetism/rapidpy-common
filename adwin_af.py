@@ -14,7 +14,7 @@ from typing import Callable, Optional
 
 from .af_history import (firing_waveform_requested, mark_firing_start, record_firing_details,
                          retain_firing_adc, retain_firing_dac)
-from .af_readback_guard import AfReadbackAbort, AfReadbackGuard
+from .af_readback_guard import AfCommissioningGuard, AfReadbackAbort, AfReadbackGuard
 
 
 def _find_adwin_btl_folder() -> str:
@@ -647,7 +647,7 @@ class AdwinAFController:
 
     def run_ramp(self, request: AdwinRampRequest, timeout_s: float = 90.0,
                  *, should_cancel: Callable[[], bool] | None = None, capture_monitor_peak=False,
-                 guard: AfReadbackGuard | None = None) -> AdwinRampResult:
+                 guard: AfReadbackGuard | AfCommissioningGuard | None = None) -> AdwinRampResult:
         self.last_ramp_times = None
         for name in ("slope_up", "slope_down", "sine_freq_hz", "io_rate_hz"):
             value = getattr(request, name)
@@ -701,7 +701,7 @@ class AdwinAFController:
         time.sleep(pauses.init_to_run_s)
         started_at = datetime.now()
         if guard is not None:
-            record_firing_details(self, guard=guard.evidence(), programmed_drive_v=drive_limit,
+            record_firing_details(self, guard_mode=guard.mode, guard=guard.evidence(), programmed_drive_v=drive_limit,
                                   programmed_overramp_v=ramp_limit)
         mark_firing_start(self)
         ret = int(self._dll.ADB_Start(self.board.process_num, self._dev))
@@ -718,16 +718,7 @@ class AdwinAFController:
                 if self.get_par(4) == 7:
                     break
                 elapsed = time.monotonic() - start
-                if guard is not None and guard.enabled and elapsed >= guard.settle_s:
-                    try:
-                        before = self.get_fpar(5)
-                        monitor = self.get_fpar(4)
-                        after = self.get_fpar(5)
-                    except Exception as exc:
-                        self._abort_readback(f"AF readback guard could not read ADwin peak telemetry: {exc}")
-                    reason = guard.mismatch(monitor, before, after)
-                    if reason:
-                        self._abort_readback(reason, monitor, after)
+                self._poll_readback_guard(guard, elapsed)
                 if elapsed > timeout_s:
                     raise AdwinError("ADWIN AF ramp timeout while waiting for process completion.")
         except (AfReadbackAbort, _AfReadbackRecoveryError):
@@ -778,10 +769,7 @@ class AdwinAFController:
                     retain_firing_dac(self, self._read_firing_buffer(32, dac_count), result.timestep_s)
                 except Exception as exc:
                     record_firing_details(self, drive_capture_warning=f"AF drive capture unavailable: {exc}")
-        if guard is not None:
-            reason = guard.mismatch(result.monitor_peak_v, result.ramp_peak_v, result.ramp_peak_v)
-            if reason:
-                self._abort_readback(reason, result.monitor_peak_v, result.ramp_peak_v)
+        self._complete_readback_guard(guard, result.monitor_peak_v, result.ramp_peak_v)
         if capture_monitor_peak:
             # Calculate the peak over the saved ADC samples instead of relying on FPar_4.
             result.monitor_peak_v = max(abs(self.count_to_voltage(value)) for value in samples)
@@ -790,6 +778,28 @@ class AdwinAFController:
         time.sleep(pauses.after_clear_s)
         self.last_ramp_times = started_at, ended_at
         return result
+
+    def _poll_readback_guard(self, guard, elapsed):
+        if guard is not None and guard.enabled and elapsed >= guard.settle_s:
+            try:
+                before = self.get_fpar(5)
+                monitor = self.get_fpar(4)
+                after = self.get_fpar(5)
+            except Exception as exc:
+                self._abort_readback(f"AF readback guard could not read ADwin peak telemetry: {exc}")
+            reason = guard.mismatch(monitor, before, after)
+            if reason:
+                self._abort_readback(reason, monitor, after)
+
+    def _complete_readback_guard(self, guard, monitor, drive):
+        if isinstance(guard, AfCommissioningGuard):
+            warning = guard.observe_peak(monitor, drive)
+            if warning:
+                record_firing_details(self, guard_warning=warning)
+        elif guard is not None:
+            reason = guard.mismatch(monitor, drive, drive)
+            if reason:
+                self._abort_readback(reason, monitor, drive)
 
     def _read_firing_buffer(self, data_no, count):
         if count <= 0:
@@ -814,6 +824,7 @@ class AdwinAFController:
         request: AdwinDenseCaptureRequest,
         timeout_s: float | None = None,
         should_stop: Callable[[], bool] | None = None,
+        *, guard: AfReadbackGuard | AfCommissioningGuard | None = None,
     ) -> AdwinDenseCaptureResult:
         """Run a dense, board-timed sine capture using the legacy ADwin process.
 
@@ -829,6 +840,15 @@ class AdwinAFController:
             raise AdwinError("Dense capture cancelled before output initialization.")
         if request.active_coil != "off" and request.diagnostic_ceiling_v is None and request.amplitude_v > self._coil_limits(request.active_coil)[0]:
             raise AdwinError("Dense capture amplitude exceeds the selected coil's configured ramp limit.")
+        drive_limit, ramp_limit = request.amplitude_v, 10.0
+        if guard is not None:
+            local_limit, _ = self._coil_limits(request.active_coil)
+            ramp = AdwinRampRequest(request.ramp_up_slope_vps, request.ramp_down_slope_vps, request.amplitude_v,
+                                   request.sine_freq_hz, request.amplitude_v, request.active_coil,
+                                   io_rate_hz=request.io_rate_hz)
+            drive_limit, ramp_limit = guard.register_limits(ramp, local_limit)
+            record_firing_details(self, guard_mode=guard.mode, guard=guard.evidence(), programmed_drive_v=drive_limit,
+                                  programmed_overramp_v=ramp_limit)
         self.boot_board()
         self.set_af_relays(request.active_coil, one_chan_on=True)
         self.clear_all_processes()
@@ -843,8 +863,8 @@ class AdwinAFController:
         self.set_fpar(32, float(request.ramp_down_slope_vps))
         self.set_fpar(33, amplitude_v)
         self.set_fpar(34, sine_freq_hz)
-        self.set_fpar(35, amplitude_v)
-        self.set_fpar(36, 10.0)
+        self.set_fpar(35, drive_limit)
+        self.set_fpar(36, ramp_limit)
         self.set_fpar(37, 10.0)
 
         self.set_par(31, int(request.ramp_mode))
@@ -869,7 +889,9 @@ class AdwinAFController:
                 raise AdwinError("Dense loopback capture stopped by user.")
             if self.get_par(4) == 7:
                 break
-            if time.monotonic() - start > timeout_s:
+            elapsed = time.monotonic() - start
+            self._poll_readback_guard(guard, elapsed)
+            if elapsed > timeout_s:
                 self._dll.ADB_Stop(self.board.process_num, self._dev)
                 self.clear_all_processes()
                 raise AdwinError("ADWIN dense loopback timeout while waiting for process completion.")
@@ -877,8 +899,8 @@ class AdwinAFController:
 
         time.sleep(max(0.1, min(1.0, duration_s / 4.0)))
 
-        out_count = max(0, self.get_par(5) - 10)
-        in_count = max(0, self.get_par(6) - 10)
+        out_counter, in_counter = self.get_par(5), self.get_par(6)
+        out_count, in_count = max(0, out_counter - 10), max(0, in_counter - 10)
         up_count = max(0, self.get_par(7))
         down_start = max(0, self.get_par(8))
         timestep_s = float(self.get_fpar(6))
@@ -887,12 +909,19 @@ class AdwinAFController:
         capture_count = min(in_count, out_count) if out_count > 0 else in_count
         if not 1 <= out_count <= 1000000 or not 1 <= in_count <= 1000000 or not math.isfinite(timestep_s) or timestep_s <= 0 or not math.isfinite(points_per_period) or points_per_period < 4:
             raise AdwinError("Dense capture returned invalid timing or data-array counts.")
-        raw_adc = self.get_data_long(31, 1, capture_count)
-        raw_dac = self.get_data_long(32, 1, capture_count)
-        if len(raw_adc) != capture_count or len(raw_dac) != capture_count:
-            raise AdwinError("Dense capture returned incomplete input/output arrays.")
+        adc_count = dac_count = capture_count
+        if guard is not None:
+            adc_count = min(1_000_000, in_counter - 2)
+            dac_count = min(1_000_000, out_counter - 2)
+            if max(in_counter, out_counter) - 2 > 1_000_000:
+                record_firing_details(self, capture_truncated=True)
+        raw_adc = self._read_firing_buffer(31, adc_count)
+        raw_dac = self._read_firing_buffer(32, dac_count)
         retain_firing_adc(self, raw_adc, timestep_s)
         retain_firing_dac(self, raw_dac, timestep_s)
+        if guard is not None:
+            self._complete_readback_guard(guard, max(abs(self.count_to_voltage(v)) for v in raw_adc),
+                                          max(abs(self.count_to_voltage(v)) for v in raw_dac))
 
         steady_start_idx = min(max(up_count - 1, 0), capture_count)
         steady_stop_idx = min(max(down_start - 1, steady_start_idx), capture_count)
