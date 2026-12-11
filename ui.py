@@ -339,8 +339,83 @@ def apply_liquid_glass_theme(app: QtWidgets.QApplication) -> None:
     app.setStyleSheet(
         f"""
         QWidget {{
-            background: #f3eee2;
+            background: transparent;
             color: #2f2827;
+        }}
+        QMainWindow,
+        QDialog,
+        QMessageBox,
+        QInputDialog,
+        QProgressDialog,
+        QFileDialog,
+        QWizard {{
+            background: #f3eee2;
+        }}
+        QMenuBar {{
+            background: rgba(255, 255, 255, 0.85);
+            border-bottom: 1px solid rgba(122, 2, 25, 0.14);
+            padding: 2px 6px;
+        }}
+        QMenuBar::item {{
+            background: transparent;
+            padding: 4px 10px;
+            border-radius: 6px;
+            color: #2f2827;
+        }}
+        QMenuBar::item:selected {{
+            background: rgba(122, 2, 25, 0.12);
+            color: {MAROON};
+        }}
+        QMenu {{
+            background: rgba(255, 253, 250, 0.98);
+            border: 1px solid rgba(122, 2, 25, 0.22);
+            border-radius: 10px;
+            padding: 5px;
+            color: #2f2827;
+        }}
+        QMenu::item {{
+            background: transparent;
+            padding: 6px 22px 6px 14px;
+            border-radius: 6px;
+        }}
+        QMenu::item:selected {{
+            background: {MAROON};
+            color: #ffffff;
+        }}
+        QMenu::separator {{
+            height: 1px;
+            background: rgba(122, 2, 25, 0.14);
+            margin: 4px 8px;
+        }}
+        QStatusBar {{
+            background: rgba(255, 255, 255, 0.72);
+            border-top: 1px solid rgba(122, 2, 25, 0.12);
+            color: #4d3a39;
+        }}
+        QToolTip {{
+            background: rgba(255, 253, 250, 0.98);
+            color: #2f2827;
+            border: 1px solid rgba(122, 2, 25, 0.28);
+            border-radius: 7px;
+            padding: 5px 8px;
+        }}
+        QGroupBox {{
+            background: rgba(255, 255, 255, 0.88);
+            border: 1px solid rgba(122, 2, 25, 0.14);
+            border-radius: 16px;
+            margin-top: 4px;
+            padding: 28px 12px 12px 12px;
+            font-weight: 700;
+        }}
+        QGroupBox::title {{
+            subcontrol-origin: border;
+            subcontrol-position: top left;
+            top: 8px;
+            left: 14px;
+            padding: 0 2px;
+            background: transparent;
+            color: {MAROON};
+            font-weight: 700;
         }}
         QFrame#card {{
             background: rgba(255, 255, 255, 0.92);
@@ -396,6 +471,15 @@ def apply_liquid_glass_theme(app: QtWidgets.QApplication) -> None:
             padding: 8px 10px;
             font-weight: 650;
         }}
+        QPlainTextEdit, QTextEdit, QTextBrowser {{
+            background: rgba(255, 255, 255, 0.90);
+            border: 1px solid rgba(122, 2, 25, 0.20);
+            border-radius: 12px;
+            padding: 6px;
+            color: #2f2827;
+            selection-background-color: {MAROON};
+            selection-color: #ffffff;
+        }}
         QPlainTextEdit#statusPill {{
             background: rgba(255, 255, 255, 0.82);
             border: 1px solid rgba(122, 2, 25, 0.16);
@@ -420,12 +504,26 @@ def apply_liquid_glass_theme(app: QtWidgets.QApplication) -> None:
             padding: 8px;
             selection-background-color: {MAROON};
         }}
+        QScrollArea {{
+            background: transparent;
+            border: none;
+        }}
+        QScrollArea > QWidget > QWidget {{
+            background: transparent;
+        }}
         QScrollArea#panelScroll {{
             background: transparent;
             border: none;
         }}
         QScrollArea#panelScroll > QWidget > QWidget {{
             background: transparent;
+        }}
+        QSplitter::handle {{
+            background: transparent;
+        }}
+        QSplitter::handle:hover {{
+            background: rgba(122, 2, 25, 0.14);
+            border-radius: 3px;
         }}
         QScrollBar:vertical {{
             background: transparent;
@@ -511,6 +609,14 @@ def apply_liquid_glass_theme(app: QtWidgets.QApplication) -> None:
             padding-right: 34px;
             min-width: 80px;
         }}
+        QComboBox QAbstractItemView {{
+            background: #ffffff;
+            border: 1px solid rgba(122, 2, 25, 0.28);
+            border-radius: 8px;
+            padding: 3px;
+            selection-background-color: {MAROON};
+            selection-color: #ffffff;
+        }}
         QComboBox::drop-down {{
             subcontrol-origin: padding;
             subcontrol-position: top right;
@@ -583,16 +689,70 @@ def apply_liquid_glass_theme(app: QtWidgets.QApplication) -> None:
             padding: 6px;
             color: #4d3a39;
         }}
+        QAbstractItemView,
+        QListWidget,
+        QTreeWidget,
+        QTableView,
         QTableWidget {{
-            background: rgba(255, 255, 255, 0.8);
+            background: rgba(255, 255, 255, 0.85);
             alternate-background-color: rgba(255, 255, 255, 0.65);
             border: 1px solid rgba(122, 2, 25, 0.16);
             border-radius: 12px;
             gridline-color: rgba(122, 2, 25, 0.12);
         }}
-        QTableWidget::item:selected {{
+        QTableWidget::item:selected,
+        QTableView::item:selected,
+        QListWidget::item:selected,
+        QTreeWidget::item:selected {{
             background: rgba(255, 205, 52, 0.38);
             color: #251f1e;
+        }}
+        QTabWidget::pane {{
+            background: rgba(255, 255, 255, 0.72);
+            border: 1px solid rgba(122, 2, 25, 0.14);
+            border-radius: 14px;
+            top: -1px;
+        }}
+        QTabBar::tab {{
+            background: rgba(255, 255, 255, 0.56);
+            border: 1px solid rgba(122, 2, 25, 0.16);
+            border-radius: 10px;
+            padding: 6px 14px;
+            margin: 2px 4px 4px 0px;
+            color: #61534d;
+            font-weight: 600;
+        }}
+        QTabBar::tab:selected {{
+            background: rgba(255, 255, 255, 0.96);
+            color: {MAROON};
+            border-bottom: 2px solid {MAROON};
+        }}
+        QProgressBar {{
+            background: rgba(255, 255, 255, 0.78);
+            border: 1px solid rgba(122, 2, 25, 0.20);
+            border-radius: 8px;
+            text-align: center;
+            min-height: 14px;
+        }}
+        QProgressBar::chunk {{
+            background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {MAROON}, stop:1 {GOLD});
+            border-radius: 7px;
+        }}
+        QCheckBox, QRadioButton {{
+            background: transparent;
+            spacing: 7px;
+        }}
+        QCheckBox::indicator, QRadioButton::indicator {{
+            width: 15px;
+            height: 15px;
+            background: #ffffff;
+            border: 1px solid rgba(122, 2, 25, 0.45);
+        }}
+        QCheckBox::indicator {{
+            border-radius: 4px;
+        }}
+        QRadioButton::indicator {{
+            border-radius: 8px;
         }}
         QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
             background-color: {GOLD};

@@ -292,19 +292,23 @@ QWidget#glassBackdrop QDoubleSpinBox:disabled {{
     background: rgba(255, 255, 255, 0.40);
 }}
 QWidget#glassBackdrop QGroupBox {{
-    background: rgba(255, 255, 255, 0.30);
-    border: 1px solid rgba(255, 255, 255, 0.85);
-    border-radius: 14px;
-    margin-top: 14px;
-    padding: 10px 8px 8px 8px;
-    font-weight: 680;
+    background: rgba(255, 255, 255, 0.56);
+    border: 1px solid rgba(255, 255, 255, 0.88);
+    border-bottom-color: rgba(122, 2, 25, 0.14);
+    border-radius: 16px;
+    margin-top: 4px;
+    padding: 28px 10px 10px 10px;
+    font-weight: 700;
 }}
 QWidget#glassBackdrop QGroupBox::title {{
-    subcontrol-origin: margin;
+    subcontrol-origin: border;
     subcontrol-position: top left;
-    left: 12px;
-    padding: 0 4px;
+    top: 8px;
+    left: 14px;
+    padding: 0 2px;
+    background: transparent;
     color: {GLASS.maroon};
+    font-weight: 700;
 }}
 QWidget#glassBackdrop QPlainTextEdit,
 QWidget#glassBackdrop QTextEdit,
