@@ -404,7 +404,7 @@ def apply_liquid_glass_theme(app: QtWidgets.QApplication) -> None:
             border: 1px solid rgba(122, 2, 25, 0.14);
             border-radius: 16px;
             margin-top: 4px;
-            padding: 28px 12px 12px 12px;
+            padding: 24px 12px 10px 12px;
             font-weight: 700;
         }}
         QGroupBox::title {{
