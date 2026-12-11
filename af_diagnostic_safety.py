@@ -83,7 +83,7 @@ def af_diagnostic_operation(controller, operation, *, store=None):
             try:
                 controller.recover_safe_field()
             except Exception as exc:
-                cleanup_error = str(exc)
+                cleanup_error = str(exc) or type(exc).__name__
             record = _record(operation, error, cleanup_error, observations=observations)
             publish_diagnostic_record(store, record)
             store.finish(token, profile, record)
@@ -105,13 +105,59 @@ def recover_af_diagnostic(controller, *, store=None):
         try:
             controller.recover_safe_field()
         except Exception as exc:
-            error = str(exc)
+            error = str(exc) or type(exc).__name__
         record = _record(pending["plan"] if pending else {"action": "verify_outputs_off"}, "", error, recovery=True)
         publish_diagnostic_record(store, record)
         if pending:
             store.finish(pending["token"], profile, record)
         if error:
             raise HardwareSafetyError(f"AF diagnostic recovery failed: {error}")
+        return record
+
+
+def pending_af_diagnostic(store=None):
+    """The unfinished standalone ADwin diagnostic, or None (main-app treatments excluded)."""
+    store = store if store is not None else HardwareSafetyStore(default_safety_path())
+    pending = store.pending()
+    return pending if pending is not None and pending["family"] == "af_diagnostic" else None
+
+
+def recover_af_diagnostic_by_boot(controller, *, store=None):
+    """Boot the original board, then verify its outputs are off.
+
+    A boot interrupted by a USB drop or power loss leaves the operation pending,
+    and a power-cycled board cannot answer until it is booted again, so
+    ``recover_af_diagnostic`` (which never boots) cannot verify it. Booting the
+    ADwin resets its DAC and digital outputs; the pending operation is closed
+    only after ``recover_safe_field`` reads the outputs back as off. The latched
+    station profile must match, and main-app treatments are never touched.
+    """
+    store = store if store is not None else HardwareSafetyStore(default_safety_path())
+    profile = station_profile(controller)
+    with store.operation_lease():
+        pending = store.pending()
+        if pending is not None and pending["family"] != "af_diagnostic":
+            raise HardwareSafetyError("Recover the unfinished main-app treatment from the main app.")
+        if pending is None:
+            raise HardwareSafetyError("No unfinished ADwin diagnostic to recover by reboot.")
+        pending = store.pending(profile)
+        error, observations = "", []
+        try:
+            controller.boot_board()
+            observations.append({"recovery_boot": controller.board.boot_file, "version": controller.test_version()})
+        except Exception as exc:
+            error = f"boot: {exc}"
+        if not error:
+            try:
+                controller.recover_safe_field()
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+        operation = dict(pending["plan"], recovered_by="explicit_board_boot")
+        record = _record(operation, "", error, recovery=True, observations=observations)
+        publish_diagnostic_record(store, record)
+        store.finish(pending["token"], profile, record)
+        if error:
+            raise HardwareSafetyError(f"ADwin reboot recovery failed: {error}")
         return record
 
 

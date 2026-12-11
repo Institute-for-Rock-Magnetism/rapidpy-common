@@ -597,7 +597,10 @@ class AdwinAFController:
         return value
 
     def test_version(self) -> int:
-        """Return ADTest_Version result. 0 = not booted / unreachable; nonzero = OK."""
+        """Return ADTest_Version status. Zero means booted and OK on this firmware.
+
+        The DLL error code signals an unreachable board.
+        """
         value = int(self._dll.ADTest_Version(self._dev, 0))
         self._raise_if_error(f"ADTest_Version(dev={self._dev})", raw_return=value)
         return value
