@@ -21,24 +21,37 @@ from .af_readback_guard import AfCommissioningGuard, AfReadbackAbort, AfReadback
 
 
 def default_sineout_process_file() -> str:
-    """Locate the compiled ADwin sine process (sineout.T91) for source and packaged apps.
+    """Locate the compiled ADwin sine process (sineout.T91) at a stable path.
 
-    Order: RAPID_ADWIN_PROCESS_FILE, the copy bundled inside a PyInstaller exe,
-    then the repository's VB6/ADwin folder. Returns "" when none exists.
+    Order: RAPID_ADWIN_PROCESS_FILE, then (packaged apps) the bundled copy
+    installed to %LOCALAPPDATA%\\RAPID\\adwin\\sineout.T91, then the
+    repository's VB6/ADwin folder. A PyInstaller app unpacks to a new temporary
+    folder on every launch; that path must never reach the hardware safety
+    profile, or an unfinished operation could not be recovered after a
+    restart. Returns "" when none exists.
     """
     import sys
-    candidates = []
     override = os.environ.get("RAPID_ADWIN_PROCESS_FILE", "").strip()
-    if override:
-        candidates.append(Path(override))
+    if override and Path(override).is_file():
+        return str(Path(override))
     bundle = getattr(sys, "_MEIPASS", None)
-    if bundle:
-        candidates.append(Path(bundle) / "VB6" / "ADwin" / "sineout.T91")
-    candidates.append(Path(__file__).resolve().parents[2] / "VB6" / "ADwin" / "sineout.T91")
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    return ""
+    bundled = Path(bundle) / "VB6" / "ADwin" / "sineout.T91" if bundle else None
+    if bundled is not None and bundled.is_file():
+        from .paths import station_data_directory
+        installed = station_data_directory("adwin") / "sineout.T91"
+        data = bundled.read_bytes()
+        try:
+            current = installed.read_bytes() if installed.is_file() else None
+        except OSError:
+            current = None
+        if current != data:
+            temporary = installed.with_name(installed.name + ".tmp")
+            temporary.write_bytes(data)
+            os.replace(temporary, installed)
+        return str(installed)
+    source = Path(__file__).resolve().parents[2] / "VB6" / "ADwin" / "sineout.T91"
+    return str(source) if source.is_file() else ""
+
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +107,6 @@ def _find_adwin_dll() -> str:
 
     Returns the first path that exists, or "" if none found.
     """
-    import shutil
     dll_name = "adwin32.dll" if struct.calcsize("P") == 4 else "adwin64.dll"
     candidates: list[Path] = [
         Path(r"C:\Windows") / dll_name,
