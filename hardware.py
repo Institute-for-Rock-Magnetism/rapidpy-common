@@ -386,6 +386,22 @@ class MotorSerialClient:
         self.query_ascii(f"{self._address(axis)}145")
         self.read_position(axis)
 
+    def relabel_turning_zero(self, axis: MotorAxisConfig) -> int:
+        """Relabel the stationary turning encoder as in VB6 RelabelPos(0)."""
+        if axis.motor_id != 2:
+            raise HardwareError("Transverse encoder relabeling is restricted to the turning axis.")
+        position = self.read_position(axis)
+        for _ in range(3):
+            if abs(position) < 10:
+                return position
+            self.zero_target_pos(axis)
+            self.query_ascii(f"{self._address(axis)}11 10  0")
+            self.query_ascii(f"{self._address(axis)}165 1802")
+            position = self.read_position(axis)
+        if abs(position) >= 10:
+            raise HardwareError("Turning position could not be verified within nine counts of zero.")
+        return position
+
     def set_torques(
         self,
         axis: MotorAxisConfig,

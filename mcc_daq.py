@@ -8,6 +8,7 @@ from ctypes.util import find_library
 import math
 import os
 import struct
+import time
 
 
 class MccError(RuntimeError):
@@ -44,6 +45,7 @@ class MccDaq:
                 getattr(dll, function).restype = ctypes.c_int
         self.dll = dll
         self._configured_bits = set()
+        self._scan_buffer = None
         self.board_name = self.probe()
 
     @staticmethod
@@ -100,3 +102,77 @@ class MccDaq:
         """Return a driven bit to input mode."""
         self._checked("cbDConfigBit", self.dll.cbDConfigBit(self.board, port, bit, 2))
         self._configured_bits.discard((port, bit))
+
+    def _scan_api(self):
+        if not isinstance(self.dll, ctypes.WinDLL if os.name == "nt" else ctypes.CDLL):
+            return  # Injected test libraries use the same signatures.
+        pointer = ctypes.POINTER
+        signatures = {
+            "cbWinBufAlloc": ([ctypes.c_long], ctypes.c_void_p),
+            "cbAInScan": ([ctypes.c_int] * 3 + [ctypes.c_long, pointer(ctypes.c_long),
+                          ctypes.c_int, ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
+            "cbGetIOStatus": ([ctypes.c_int, pointer(ctypes.c_short), pointer(ctypes.c_long),
+                               pointer(ctypes.c_long), ctypes.c_int], ctypes.c_int),
+            "cbStopIOBackground": ([ctypes.c_int, ctypes.c_int], ctypes.c_int),
+            "cbWinBufToArray": ([ctypes.c_void_p, pointer(ctypes.c_ushort),
+                                 ctypes.c_long, ctypes.c_long], ctypes.c_int),
+            "cbWinBufFree": ([ctypes.c_void_p], ctypes.c_int),
+        }
+        for name, (args, result) in signatures.items():
+            function = getattr(self.dll, name)
+            function.argtypes, function.restype = args, result
+
+    def _scan_status(self):
+        status, count, index = ctypes.c_short(), ctypes.c_long(), ctypes.c_long()
+        self._checked("cbGetIOStatus", self.dll.cbGetIOStatus(
+            self.board, ctypes.byref(status), ctypes.byref(count), ctypes.byref(index), 1))
+        if status.value not in (0, 1):
+            raise MccError(f"Unexpected MCC analog input status {status.value}.")
+        return status.value, count.value
+
+    def release_analog_scan(self):
+        if self._scan_buffer is not None:
+            self._checked("cbStopIOBackground", self.dll.cbStopIOBackground(self.board, 1))
+            if self._scan_status()[0] != 0:
+                raise MccError("MCC background input stop is unverified. Original buffer retained.")
+            self._checked("cbWinBufFree", self.dll.cbWinBufFree(self._scan_buffer))
+            self._scan_buffer = None
+
+    def scan_analog_input(self, channel, voltage_range, samples, rate_hz, *, cancelled, timeout_s):
+        """Capture a bounded, single-channel VB6 BACKGROUND acquisition."""
+        if (any(type(value) is not int for value in (channel, voltage_range, samples, rate_hz))
+                or channel < 0 or voltage_range < 0 or not 1 <= samples <= 1_000_000 or rate_hz <= 0
+                or not math.isfinite(timeout_s) or timeout_s <= 0):
+            raise ValueError("Configure the MCC input channel, range, finite scan length, rate, and timeout.")
+        if self._scan_buffer is not None:
+            raise MccError("Recover the previous MCC background acquisition first.")
+        if cancelled():
+            raise InterruptedError("MCC acquisition cancelled before start.")
+        self._scan_api()
+        if self._scan_status()[0] != 0:
+            raise MccError("The MCC analog input board is already scanning.")
+        buffer = self.dll.cbWinBufAlloc(samples)
+        if not buffer:
+            raise MccError("MCC analog input buffer allocation failed.")
+        self._scan_buffer = buffer
+        rate = ctypes.c_long(rate_hz)
+        words = (ctypes.c_ushort * samples)()
+        try:
+            self._checked("cbAInScan", self.dll.cbAInScan(
+                self.board, channel, channel, samples, ctypes.byref(rate), voltage_range, buffer, 1))
+            deadline = time.monotonic() + timeout_s
+            while True:
+                if cancelled():
+                    raise InterruptedError("MCC acquisition cancelled.")
+                running, count = self._scan_status()
+                if not running:
+                    break
+                if time.monotonic() >= deadline:
+                    raise MccError("MCC background input timed out.")
+                time.sleep(0.02)
+            if count != samples or rate.value <= 0:
+                raise MccError("MCC background input returned incomplete acquisition metadata.")
+            self._checked("cbWinBufToArray", self.dll.cbWinBufToArray(buffer, words, 0, samples))
+        finally:
+            self.release_analog_scan()
+        return rate.value, tuple(words)

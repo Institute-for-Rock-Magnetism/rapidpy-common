@@ -7,6 +7,7 @@ import platform
 import struct
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -158,6 +159,14 @@ class AdwinCoilLimits:
     axial_monitor_max: float = 10.0
     trans_ramp_max: float = 10.0
     trans_monitor_max: float = 10.0
+
+
+@dataclass(frozen=True)
+class AdwinAfPauseConstants:
+    after_clear_s: float = 0.3
+    boot_to_init_s: float = 0.3
+    init_to_run_s: float = 0.3
+    end_to_outputs_s: float = 0.3
 
 
 @dataclass(slots=True)
@@ -524,6 +533,15 @@ class AdwinAFController:
         self._raise_if_error(f"Get_Digout(dev={self._dev})", raw_return=value)
         return value
 
+    def get_digin(self) -> int:
+        read = self._dll._dll.Get_Digin
+        read.argtypes, read.restype = [ctypes.c_int], ctypes.c_long
+        value = int(read(self._dev))
+        self._raise_if_error(f"Get_Digin(dev={self._dev})", raw_return=value)
+        if not 0 <= value <= 0x3F:
+            raise AdwinError("ADwin-light-16 digital input word is invalid.")
+        return value
+
     def test_version(self) -> int:
         """Return ADTest_Version result. 0 = not booted / unreachable; nonzero = OK."""
         value = int(self._dll.ADTest_Version(self._dev, 0))
@@ -620,6 +638,7 @@ class AdwinAFController:
 
     def run_ramp(self, request: AdwinRampRequest, timeout_s: float = 90.0,
                  *, should_cancel: Callable[[], bool] | None = None, capture_monitor_peak=False) -> AdwinRampResult:
+        self.last_ramp_times = None
         for name in ("slope_up", "slope_down", "sine_freq_hz", "io_rate_hz"):
             value = getattr(request, name)
             if isinstance(value, bool) or not math.isfinite(float(value)) or float(value) <= 0:
@@ -631,18 +650,22 @@ class AdwinAFController:
             value = getattr(request, name)
             if isinstance(value, bool) or not math.isfinite(float(value)) or not 0 <= value <= min(10., limit):
                 raise AdwinError(f"AF ramp {name} exceeds the selected coil's voltage limit.")
-        if (request.ramp_mode not in {2, 3} or request.ramp_down_mode not in {0, 1}
+        if (request.ramp_mode not in {1, 2, 3} or request.ramp_down_mode not in {0, 1}
                 or isinstance(request.hold_ms, bool) or not isinstance(request.hold_ms, int) or request.hold_ms < 0):
             raise AdwinError("AF ramp requires a supported calibrated/clip mode and non-negative integer hold time.")
         if not math.isfinite(float(timeout_s)) or timeout_s <= 0:
             raise AdwinError("AF ramp timeout must be finite and positive.")
         if capture_monitor_peak and request.ramp_mode != 3:
             raise AdwinError("Monitor peak capture requires the fixed-drive clip process.")
+        if self.board.ramp_dac_chan not in (1, 2) or not 1 <= self.board.monitor_adc_chan <= 16:
+            raise AdwinError("AF requires a configured DAC in 1..2 and ADC in 1..16.")
         if should_cancel is not None and should_cancel():
             raise AdwinError("ADWIN AF ramp cancelled before initialization.")
+        pauses = AdwinAfPauseConstants()
         self.boot_board()
         self.set_af_relays(request.active_coil, one_chan_on=True)
         self.clear_all_processes()
+        time.sleep(pauses.boot_to_init_s)
         self.load_process()
 
         max_ramp_v, max_mon_v = self._coil_limits(request.active_coil)
@@ -664,26 +687,32 @@ class AdwinAFController:
         self.set_par(37, round(request.ramp_peak_voltage * request.sine_freq_hz / request.slope_down))
         self.set_par(38, int(request.ramp_down_mode))
 
+        time.sleep(pauses.init_to_run_s)
+        started_at = datetime.now()
         ret = int(self._dll.ADB_Start(self.board.process_num, self._dev))
         if ret != 0:
             raise AdwinError(f"Start_Process({self.board.process_num}) failed with code {ret}.")
 
         start = time.monotonic()
         try:
+            time.sleep(0.1)
             while True:
                 if should_cancel is not None and should_cancel():
                     raise AdwinError("ADWIN AF ramp cancelled while running.")
+                time.sleep(0.2)
                 if self.get_par(4) == 7:
                     break
                 if time.monotonic() - start > timeout_s:
                     raise AdwinError("ADWIN AF ramp timeout while waiting for process completion.")
-                time.sleep(0.2)
         except Exception as exc:
             stop_result = int(self._dll.ADB_Stop(self.board.process_num, self._dev))
             if stop_result != 0:
                 raise AdwinError(f"{exc}; process stop failed with code {stop_result}.") from exc
             raise
 
+        ended_at = datetime.now()
+        time.sleep(pauses.end_to_outputs_s)
+        time.sleep(0.2)
         result = AdwinRampResult(
             out_count=max(0, self.get_par(5) - 10),
             in_count=max(0, self.get_par(6) - 10),
@@ -706,6 +735,8 @@ class AdwinAFController:
             result.monitor_peak_v = max(abs(self.count_to_voltage(value)) for value in samples)
 
         self.clear_all_processes()
+        time.sleep(pauses.after_clear_s)
+        self.last_ramp_times = started_at, ended_at
         return result
 
     def run_dense_loopback(
