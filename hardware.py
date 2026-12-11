@@ -96,7 +96,7 @@ class MotorSerialClient:
         self._twin_observer = observer
 
     def _observe_twin(self, event, axis, *values) -> None:
-        observer = self._twin_observer
+        observer = getattr(self, "_twin_observer", None)
         if observer is not None:
             try:
                 observer(event, axis, *values)
@@ -506,7 +506,9 @@ class MotorSerialClient:
                 break
             old1, old0 = old0, pos
             if time.monotonic() - start > timeout_s:
-                raise HardwareError(f"Timed out waiting for motor {axis.name} to stop.")
+                detail = f"Timed out waiting for motor {axis.name} to stop."
+                self._observe_twin("proof", axis, pos, False, detail)
+                raise HardwareError(detail)
         self.stop(axis)
         self._observe_twin("stopped", axis, pos)
 
@@ -578,7 +580,8 @@ class MotorSerialClient:
         if angle_delta > 180:
             angle_delta = 360 - angle_delta
         outcome = MoveResult(target=result.target, final_position=result.final_position, success=angle_delta <= 5.0)
-        self._observe_twin("result", axis, outcome)
+        if not outcome.success:
+            self._observe_twin("proof", axis, outcome.final_position, False, "Turn exceeded its tolerance")
         return outcome
 
     def turning_motor_spin(
@@ -635,7 +638,8 @@ class MotorSerialClient:
             self.move_motor(axis, target, speeds[speed_index], wait_for_stop=True, acceleration=96637)
             curpos = self.read_position(axis)
         outcome = MoveResult(target=target, final_position=curpos, success=(abs(curpos - target) <= 150 or target == 0))
-        self._observe_twin("result", axis, outcome)
+        if not outcome.success:
+            self._observe_twin("proof", axis, outcome.final_position, False, "Lift exceeded its tolerance")
         return outcome
 
     def relabel_pos(self, axis: MotorAxisConfig, pos: int, tolerance: int = 10, max_cycles: int = 20) -> None:
@@ -692,7 +696,7 @@ class MotorSerialClient:
         final_pos = self.read_position(updown_axis)
         self._check_motion_cancel()
         self.zero_target_pos(updown_axis)
-        self._observe_twin("homed", updown_axis)
+        self._observe_twin("homed", updown_axis, None)
         return MoveResult(target=0, final_position=final_pos, success=True)
 
     def home_xy_to_center(
