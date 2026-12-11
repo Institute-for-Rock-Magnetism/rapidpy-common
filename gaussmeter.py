@@ -78,6 +78,12 @@ class GaussmeterConnectionError(GaussmeterError):
     """Raised when a gaussmeter connection cannot be established."""
 
 
+class GaussmeterReleaseError(GaussmeterConnectionError):
+    def __init__(self, port, retry):
+        super().__init__(f"Could not release the gaussmeter connection on {port}.")
+        self.retry = retry
+
+
 class GaussmeterTimeoutError(GaussmeterError):
     """Raised when the driver does not report a state transition in time."""
 
@@ -637,11 +643,13 @@ class _Gm0GaussmeterBackend:
 
     def disconnect(self) -> None:
         if self._handle >= 0:
-            try:
-                self._driver.gm0_killgm(self._handle)
-            finally:
-                self._handle = -1
-                self.connected = False
+            result = self._driver.gm0_killgm(self._handle)
+            # The 908A library can return zero even when it leaves the handle
+            # allocated. Its connection query returns -1 for an invalid handle.
+            if result != 0 or self._driver.gm0_getconnect(self._handle) != -1:
+                raise GaussmeterConnectionError("The gaussmeter driver did not release its handle.")
+            self._handle = -1
+            self.connected = False
 
     def wait_for_data(self, timeout_s: float = DEFAULT_SAMPLE_TIMEOUT_S) -> None:
         self._require_connection()
@@ -1077,4 +1085,7 @@ def probe_gaussmeter_port(
     except GaussmeterError:
         return None
     finally:
-        client.disconnect()
+        try:
+            client.disconnect()
+        except Exception as exc:
+            raise GaussmeterReleaseError(port, client.disconnect) from exc
