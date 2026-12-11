@@ -48,7 +48,8 @@ class Owner:
 
 
 def _legacy_owner(family, action, helper):
-    if family == "queue":
+    if family in ("queue", "motion", "acquisition", "vacuum", "field_outputs"):
+        # Queue child stages (motion/acquisition/vacuum/field_outputs) belong to RAPID's queue.
         return Owner("rapid_main", panel=_QUEUE_PANEL)
     if family in ("pulse", "rrm", "af", "arm"):
         return Owner("rapid_main", panel=APPS["rapid_main"][1])
