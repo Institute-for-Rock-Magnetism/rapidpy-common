@@ -19,11 +19,16 @@ def vacuum_binding(vacuum, port=None, baud=None):
     return binding
 
 
-def vacuum_serial_off_acknowledged(output, evidence):
-    command, replies = {
-        'pump': ('10M00', ('ACK', 'OFF', 'MOTOR OFF', 'PUMP OFF')),
-        'valve': ('10V00', ('ACK', 'CLOSED', 'VALVE CLOSED')),
-    }[output]
+_VACUUM_SERIAL_REPLIES = {
+    ('pump', True): ('10MFF', ('ACK', 'ON', 'MOTOR ON', 'PUMP ON')),
+    ('valve', True): ('10VFF', ('ACK', 'OPEN', 'VALVE OPEN')),
+    ('pump', False): ('10M00', ('ACK', 'OFF', 'MOTOR OFF', 'PUMP OFF')),
+    ('valve', False): ('10V00', ('ACK', 'CLOSED', 'VALVE CLOSED')),
+}
+
+
+def vacuum_serial_acknowledged(output, enabled, evidence):
+    command, replies = _VACUUM_SERIAL_REPLIES[output, enabled]
     if not isinstance(evidence, dict) or evidence.get('command') != command:
         return False
     reply = evidence.get('reply')
@@ -32,10 +37,6 @@ def vacuum_serial_off_acknowledged(output, evidence):
 
 def vacuum_output_evidence(binding, action, evidence, *, positive_off=False):
     """Match every commanded output to all of its configured transports."""
-    commands = {
-        ('pump', True): '10MFF', ('valve', True): '10VFF',
-        ('pump', False): '10M00', ('valve', False): '10V00',
-    }
     sequence = {
         'enable': (('pump', True), ('valve', True)),
         'pump_ready': (('valve', False), ('pump', True)),
@@ -53,10 +54,10 @@ def vacuum_output_evidence(binding, action, evidence, *, positive_off=False):
     for output, enabled in sequence:
         if serial:
             item = next(entries)
-            if (not isinstance(item, dict) or item.get('command') != commands[output, enabled]
+            if (not isinstance(item, dict) or item.get('command') != _VACUUM_SERIAL_REPLIES[output, enabled][0]
                     or not isinstance(item.get('reply'), str) or not item['reply'].strip()):
                 return False
-            if positive_off and not enabled and not vacuum_serial_off_acknowledged(output, item):
+            if positive_off and not enabled and not vacuum_serial_acknowledged(output, False, item):
                 return False
         if output in mcc:
             item = next(entries)

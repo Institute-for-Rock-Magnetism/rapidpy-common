@@ -94,6 +94,16 @@ def _verified_vacuum_stage(stage):
         or (action == 'pump_ready' and _verified_pump_ready(record, profile))))
 
 
+def verified_mcc_vacuum_off(profile, record):
+    return (isinstance(record, dict) and record.get('schema') == 'rapidpy.queue_vacuum_release.v1'
+            and record.get('station_binding') == profile
+            and record.get('operation') == 'release' and not record.get('error')
+            and record.get('safe_state_confirmed') is True and record.get('simulated') is False
+            and record.get('output_state_acknowledged') is True
+            and record.get('pump_enabled') is False and record.get('valve_connected') is False
+            and vacuum_output_evidence(profile, 'release', record.get('command_evidence'), positive_off=True))
+
+
 def _validate_queue_record(record):
     if (not isinstance(record, dict) or record.get('schema') != 'rapidpy.queue_safe_state.v1'
             or not isinstance(record.get('checks'), dict) or set(record['checks']) != QUEUE_CHECKS
@@ -146,6 +156,12 @@ def validate_queue_state(state):
     if (not isinstance(bindings, dict) or not bindings or set(bindings) - STAGE_FAMILIES
             or any(not isinstance(value, dict) for value in bindings.values())):
         raise ValueError('invalid queue stage bindings')
+    manual = state.get('manual_vacuum_off')
+    if manual is not None:
+        vacuum = bindings.get('vacuum', {})
+        if (not vacuum.get('mcc_outputs') or manual['status'] not in {'pending', 'verified'}
+                or (manual['status'] == 'verified' and not verified_mcc_vacuum_off(vacuum, manual['record']))):
+            raise ValueError('Invalid manual MCC vacuum OFF evidence.')
     count = state['stage_count']
     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
         raise ValueError('invalid queue stage count')
@@ -195,13 +211,7 @@ def validate_queue_state(state):
                 or record.get('simulated') is not False or state['history_head'] is None):
             raise ValueError('queue stage lacks verified physical evidence')
         if (stage['family'] == 'vacuum' and stage['profile'].get('mcc_outputs')
-                and (record.get('schema') != 'rapidpy.queue_vacuum_release.v1'
-                     or record.get('station_binding') != stage['profile']
-                     or record.get('operation') != 'release' or record.get('error')
-                     or record.get('output_state_acknowledged') is not True
-                     or record.get('pump_enabled') is not False or record.get('valve_connected') is not False
-                     or not vacuum_output_evidence(stage['profile'], 'release', record.get('command_evidence'),
-                                                   positive_off=True))):
+                and not verified_mcc_vacuum_off(stage['profile'], record)):
             raise ValueError('queue MCC vacuum release lacks verified original output evidence')
     if stage['status'] == 'held' and (not _verified_vacuum_stage(stage) or state['history_head'] is None):
         raise ValueError('queue vacuum hold lacks native acknowledgement evidence')
@@ -469,6 +479,32 @@ class QueueSafetyStore(HardwareSafetyStore):
             elif _verified_vacuum_stage(stage):
                 stage['status'] = 'held'
             state['history_head'] = self._publish_event(state, stage)
+            validate_queue_state(state)
+            self._write(state)
+
+    def record_manual_vacuum_off(self, token, binding, record=None):
+        """Journal a panel OFF under the exclusive station lease."""
+        with self._locked():
+            state = self._queue(token)
+            profile = state['profile']
+            vacuum = profile['stage_profiles'].get('vacuum', {})
+            if (profile.get('helper') != 'rapid_main_queue' or not binding.get('mcc_outputs')
+                    or profile.get('resources', {}).get('vacuum') != binding
+                    or any(vacuum.get(key) != value for key, value in binding.items())):
+                raise HardwareSafetyError('Restore the original queue vacuum wiring before switching outputs OFF.')
+            if record is None:
+                self.verify_history(state, latest_only=True)
+                state['manual_vacuum_off'] = dict(status='pending', record=None)
+            else:
+                if state.get('manual_vacuum_off', {}).get('status') != 'pending':
+                    raise HardwareSafetyError('Journal the manual vacuum OFF before recording evidence.')
+                snapshot = _record_snapshot(record)
+                verified = verified_mcc_vacuum_off(vacuum, snapshot)
+                state['manual_vacuum_off'] = dict(status='verified' if verified else 'pending', record=snapshot)
+                stage = state['stage']
+                if verified and stage and stage['family'] == 'vacuum' and stage['status'] in {'pending', 'held'}:
+                    stage.update(status='verified', record=snapshot)
+                    state['history_head'] = self._publish_event(state, stage)
             validate_queue_state(state)
             self._write(state)
 
