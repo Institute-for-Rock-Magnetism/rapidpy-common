@@ -79,16 +79,29 @@ class MotorSerialClient:
         config: Optional[MotorControllerConfig] = None,
         *,
         trace: Callable[[str, str, str], None] | None = None,
+        twin_observer: Callable | None = None,
     ) -> None:
         self._serial: Optional[serial.Serial] = None
         self._port: str = ""
         self._trace = trace
+        self._twin_observer = twin_observer
         self._last_command = ""
         self._io_lock = threading.RLock()
         self._last_position: dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0}
         self._xy_last_pos: tuple[int, int] = (0, 0)
         self._axis_torque_capability: dict[int, bool] = {}
         self.config = config or MotorControllerConfig()
+
+    def set_twin_observer(self, observer: Callable | None) -> None:
+        self._twin_observer = observer
+
+    def _observe_twin(self, event, axis, *values) -> None:
+        observer = getattr(self, "_twin_observer", None)
+        if observer is not None:
+            try:
+                observer(event, axis, *values)
+            except Exception:
+                pass
 
     def _emit_trace(self, direction: str, payload: str, detail: str) -> None:
         if self._trace is None:
@@ -337,7 +350,7 @@ class MotorSerialClient:
                 self._axis_torque_capability[axis_id] = True
                 torque_reading = self._signed_word(torque_register)
         self._last_position[axis.motor_id] = actual
-        return MotorTelemetry(
+        telemetry = MotorTelemetry(
             timestamp=time.monotonic(),
             axis_name=axis.name,
             target_position=target,
@@ -347,6 +360,8 @@ class MotorSerialClient:
             velocity_2=self._signed_word(velocity_register),
             actual_torque=torque_reading,
         )
+        self._observe_twin("telemetry", axis, telemetry)
+        return telemetry
 
     def poll_motor(self, axis: MotorAxisConfig) -> str:
         return self.query_ascii(f"{self._address(axis)}0")
@@ -362,6 +377,7 @@ class MotorSerialClient:
             self._emit_trace("ERROR", response, f"motor position parse failed: {exc}")
             raise
         self._last_position[axis.motor_id] = pos
+        self._observe_twin("position", axis, pos)
         return pos
 
     def check_internal_status(self, axis: MotorAxisConfig, bit: int) -> int:
@@ -374,17 +390,22 @@ class MotorSerialClient:
         return (status_word // (2 ** bit)) % 2
 
     def halt(self, axis: MotorAxisConfig) -> str:
-        return self.query_ascii(f"{self._address(axis)}2")
+        reply = self.query_ascii(f"{self._address(axis)}2")
+        self._observe_twin("halt_requested", axis)
+        return reply
 
     def stop(self, axis: MotorAxisConfig) -> str:
-        return self.query_ascii(f"{self._address(axis)}3 0")
+        reply = self.query_ascii(f"{self._address(axis)}3 0")
+        self._observe_twin("stop_requested", axis)
+        return reply
 
     def reset(self, axis: MotorAxisConfig) -> str:
         return self.query_ascii(f"{self._address(axis)}4")
 
     def zero_target_pos(self, axis: MotorAxisConfig) -> None:
         self.query_ascii(f"{self._address(axis)}145")
-        self.read_position(axis)
+        position = self.read_position(axis)
+        self._observe_twin("reference_reset", axis, position)
 
     def relabel_turning_zero(self, axis: MotorAxisConfig) -> int:
         """Relabel the stationary turning encoder as in VB6 RelabelPos(0)."""
@@ -456,6 +477,7 @@ class MotorSerialClient:
         self.query_ascii(
             f"{self._address(axis)}{opcode} {target} {use_accel} {velocity} {stop_enable} {stop_condition}"
         )
+        self._observe_twin("request", axis, target, relative_mode, velocity, use_accel)
         if wait_for_stop:
             self.wait_for_motor_stop(axis)
         final_pos = self.read_position(axis)
@@ -500,8 +522,11 @@ class MotorSerialClient:
                 break
             old1, old0 = old0, pos
             if time.monotonic() - start > timeout_s:
-                raise HardwareError(f"Timed out waiting for motor {axis.name} to stop.")
+                detail = f"Timed out waiting for motor {axis.name} to stop."
+                self._observe_twin("proof", axis, pos, False, detail)
+                raise HardwareError(detail)
         self.stop(axis)
+        self._observe_twin("stopped", axis, pos)
 
     def convert_hole_to_pos(self, target_hole: float, current_pos: int) -> int:
         full_loop = abs((self.config.slot_max - self.config.slot_min + 1) * self.config.one_step)
@@ -570,7 +595,10 @@ class MotorSerialClient:
         angle_delta = abs((final_angle - angle) % 360)
         if angle_delta > 180:
             angle_delta = 360 - angle_delta
-        return MoveResult(target=result.target, final_position=result.final_position, success=angle_delta <= 5.0)
+        outcome = MoveResult(target=result.target, final_position=result.final_position, success=angle_delta <= 5.0)
+        if not outcome.success:
+            self._observe_twin("proof", axis, outcome.final_position, False, "Turn exceeded its tolerance")
+        return outcome
 
     def turning_motor_spin(
         self,
@@ -625,18 +653,25 @@ class MotorSerialClient:
             self.move_motor(axis, mid, self.config.lift_speed_slow, wait_for_stop=True, acceleration=96637)
             self.move_motor(axis, target, speeds[speed_index], wait_for_stop=True, acceleration=96637)
             curpos = self.read_position(axis)
-        return MoveResult(target=target, final_position=curpos, success=(abs(curpos - target) <= 150 or target == 0))
+        outcome = MoveResult(target=target, final_position=curpos, success=(abs(curpos - target) <= 150 or target == 0))
+        if not outcome.success:
+            self._observe_twin("proof", axis, outcome.final_position, False, "Lift exceeded its tolerance")
+        return outcome
 
     def relabel_pos(self, axis: MotorAxisConfig, pos: int, tolerance: int = 10, max_cycles: int = 20) -> None:
+        moved_reference = False
         for _ in range(max_cycles):
             self._check_motion_cancel()
             current = self.read_position(axis)
             if abs(current - pos) < tolerance:
+                if moved_reference:
+                    self._observe_twin("reference_reset", axis, current)
                 return
             self._check_motion_cancel()
             self.zero_target_pos(axis)
             self.query_ascii(f"{self._address(axis)}11 10 {-int(pos)}")
             self.query_ascii(f"{self._address(axis)}165 1802")
+            moved_reference = True
         raise HardwareError(f"Unable to relabel motor {axis.name} to position {pos}.")
 
     def home_to_top(self, updown_axis: MotorAxisConfig) -> MoveResult:
@@ -645,6 +680,7 @@ class MotorSerialClient:
             self._check_motion_cancel()
             self.zero_target_pos(updown_axis)
             pos = self.read_position(updown_axis)
+            self._observe_twin("homed", updown_axis, pos)
             return MoveResult(target=0, final_position=pos, success=True)
 
         up_pos = self.read_position(updown_axis)
@@ -676,6 +712,7 @@ class MotorSerialClient:
         final_pos = self.read_position(updown_axis)
         self._check_motion_cancel()
         self.zero_target_pos(updown_axis)
+        self._observe_twin("homed", updown_axis, None)
         return MoveResult(target=0, final_position=final_pos, success=True)
 
     def home_xy_to_center(
