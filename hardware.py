@@ -248,6 +248,11 @@ class MotorSerialClient:
 
     @staticmethod
     def _parse_position(response: str) -> int:
+        # Only a Quicksilver data ACK ("# aa cccc hhhh llll") carries a position.
+        # A NAK ("! ...") or line noise with two hex groups must never be read
+        # as counts: the lift retry below moves on this value.
+        if not response.startswith("#"):
+            raise HardwareError(f"Motor reply is not a position ACK: {response!r}")
         # VB6's 20-byte reply includes the CR that read_ascii strips.
         if len(response) >= 19:
             token = response[10:14] + response[15:19]
@@ -594,6 +599,13 @@ class MotorSerialClient:
         curpos = self.read_position(axis)
         if abs(curpos - target) > 100 and target != 0:
             mid = round((curpos + starting_pos) / 2)
+            low, high = sorted((starting_pos, target))
+            if not low <= mid <= high:
+                # VB6 has no such check; a misread position must not become a move.
+                raise HardwareError(
+                    f"Lift retry refused: midpoint {mid} is outside the commanded travel "
+                    f"{starting_pos} to {target} (read back {curpos})."
+                )
             self.move_motor(axis, mid, self.config.lift_speed_slow, wait_for_stop=True, acceleration=96637)
             self.move_motor(axis, target, speeds[speed_index], wait_for_stop=True, acceleration=96637)
             curpos = self.read_position(axis)

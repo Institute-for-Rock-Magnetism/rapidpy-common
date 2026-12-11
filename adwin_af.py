@@ -749,7 +749,7 @@ class AdwinAFController:
         self.set_par(31, int(request.ramp_mode))
         self.set_par(32, int(request.dac_chan))
         self.set_par(33, int(request.adc_chan))
-        self.set_par(34, int(1_000_000.0 / io_rate_hz * 40.0))
+        self.set_par(34, round(1_000_000.0 / io_rate_hz * 40.0))
         self.set_par(35, int(request.noise_level))
         self.set_par(36, max(1, int(round(duration_s * sine_freq_hz))))
         self.set_par(37, max(1, int(request.ramp_down_periods)))
