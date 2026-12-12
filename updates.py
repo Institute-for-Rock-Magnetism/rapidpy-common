@@ -56,7 +56,11 @@ class InstrumentUpdater(Updater):
         self, config, version, parent=None, *, busy_reason: Callable[[], str | None],
         confirm=None, notify=None, allow_install: bool = True, show_progress: bool = True, **kwargs,
     ):
-        check_only = not allow_install or _is_onefile()
+        # Only the station installer can switch a versioned installation.
+        root = Path(sys.executable).resolve().parent
+        managed = (getattr(sys, "frozen", False) and root.parent.name == "versions"
+                   and (root / "build_manifest.json").is_file())
+        check_only = not allow_install or managed or _is_onefile()
         if check_only:
             kwargs["root"] = None
         super().__init__(config, version, parent, **kwargs)
