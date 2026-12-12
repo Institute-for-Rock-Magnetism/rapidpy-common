@@ -334,6 +334,12 @@ def apply_liquid_glass_theme(app: QtWidgets.QApplication) -> None:
     arrow_up = (assets_dir / "arrow_up.svg").as_posix()
 
     app.setStyle("Fusion")
+    # Some Windows Qt platforms expose no system fonts. Without a real face
+    # Qt measures every character as a full em, inflating layout minimums.
+    if sys.platform == "win32" and not QtGui.QFontDatabase.families():
+        segoe = QtCore.QStandardPaths.locate(QtCore.QStandardPaths.FontsLocation, "segoeui.ttf")
+        if segoe:
+            QtGui.QFontDatabase.addApplicationFont(segoe)
     font = QtGui.QFont(TOKENS.font_sans[0], TOKENS.font_base_pt)
     for family in TOKENS.font_sans[1:]:
         if not QtGui.QFontInfo(font).exactMatch():
