@@ -1,6 +1,7 @@
 """Qt widgets and asynchronous window closeout for the shared safety lifecycle."""
 
 import logging
+import threading
 
 from PySide6 import QtCore, QtWidgets
 
@@ -49,7 +50,7 @@ class SafetyBanner(QtWidgets.QFrame):
 
 
 class LifecycleRunner(QtCore.QObject):
-    """Start from the GUI thread and deliver one callable's result or exception there."""
+    """Run one callable off the GUI thread and deliver its result or exception there."""
 
     finished = QtCore.Signal(object)
     _completed = QtCore.Signal(object)
@@ -69,9 +70,14 @@ class LifecycleRunner(QtCore.QObject):
                 result = method()
             except Exception as exc:
                 result = exc
-            self._completed.emit(result)
+            try:
+                self._completed.emit(result)
+            except RuntimeError:
+                pass  # The window was destroyed while the check ran.
 
-        QtCore.QThreadPool.globalInstance().start(run)
+        # A dedicated daemon thread: work queued on the shared Qt pool cannot
+        # delay a safety check, and the thread never outlives the app.
+        threading.Thread(target=run, name="rapidpy-safety-lifecycle", daemon=True).start()
         return True
 
     @QtCore.Slot(object)
