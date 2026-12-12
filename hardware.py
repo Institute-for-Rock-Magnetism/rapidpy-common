@@ -704,6 +704,8 @@ class MotorSerialClient:
                 target=-2 * int(self.config.meas_pos),
                 velocity=int(self.config.lift_speed_slow),
                 wait_for_stop=True,
+                stop_enable=-1,
+                stop_condition=1,
             )
 
         if self.check_internal_status(updown_axis, 4) != 1:
