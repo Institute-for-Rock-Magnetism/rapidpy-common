@@ -15,6 +15,7 @@ import threading
 import uuid
 
 from .af_relay_settings import RELAY_WIRING_CHANGED, has_legacy_relay_profile
+from .relay_wiring import load_relay_wiring, relay_wiring_path
 
 
 class HardwareSafetyError(RuntimeError):
@@ -34,6 +35,59 @@ def default_safety_path():
 
 _snapshot_locks = {}
 _snapshot_locks_guard = threading.Lock()
+
+
+def _same_station_profile(state, profile):
+    saved = state["profile"]
+    if _canonical(saved) == _canonical(profile):
+        return True
+    if state["family"] == "af_diagnostic" and isinstance(saved.get("adwin_board"), dict):
+        old_board = saved["adwin_board"]
+        new_board = profile.get("adwin_board")
+        if isinstance(new_board, dict) and "wiring" not in old_board:
+            # Older diagnostic journals have the same board, process and
+            # masks but no station wiring metadata. Recovery only clears outputs.
+            legacy_board = {key: value for key, value in new_board.items()
+                            if key not in {"wiring", "station_bound", "wiring_error"}}
+            return _canonical(saved) == _canonical(dict(profile, adwin_board=legacy_board))
+    return False
+
+
+def _relay_wiring_recovery_error(family, saved, profile, *, check_file=False):
+    if family == "queue":
+        saved = saved.get("stage_profiles", {}).get("af", saved)
+        profile = profile.get("stage_profiles", {}).get("af", profile)
+    old_board = saved.get("adwin_board") or {}
+    current_board = profile.get("adwin_board") or {}
+    if "relay_wiring" not in saved and "wiring" not in old_board:
+        return None
+    old = saved.get("relay_wiring", old_board.get("wiring"))
+    current = profile.get("relay_wiring", current_board.get("wiring"))
+    invalid = current_board.get("wiring_error", "")
+    if check_file and (old_board.get("station_bound") or isinstance(saved.get("relay_wiring"), dict)):
+        try:
+            current = load_relay_wiring(old_board).to_dict()
+            invalid = ""
+        except ValueError as exc:
+            current, invalid = None, str(exc)
+    if _canonical(old) == _canonical(current) and invalid == old_board.get("wiring_error", ""):
+        return None
+    if old is None and current is None and not invalid:
+        return None
+
+    def roles(wiring):
+        assigned = wiring.get("roles") if isinstance(wiring, dict) else None
+        return ", ".join(f"bit {bit}={role}" for bit, role in enumerate(assigned)) if assigned else "unavailable"
+
+    current_roles = f"unavailable (invalid file: {invalid})" if invalid else roles(current)
+    if family == "af_diagnostic":
+        recovery = "Restore the original file, or use Recover with reboot in the ADwin tester to verify outputs off."
+    else:
+        recovery = "Restore the original wiring file and recover from RAPID main."
+    return HardwareSafetyError(
+        f"Relay wiring file {relay_wiring_path()} changed. Saved roles: {roles(old)}. "
+        f"Current roles: {current_roles}. {recovery}"
+    )
 
 
 def _snapshot_lock(path):
@@ -178,7 +232,7 @@ class HardwareSafetyStore:
                              started_at=datetime.now(timezone.utc).isoformat(), record=None))
             return token
 
-    def finish(self, token, profile, record):
+    def finish(self, token, profile, record, *, reboot_recovery=False):
         snapshot = record.to_dict()
         with self._locked():
             state = self.read()
@@ -186,7 +240,11 @@ class HardwareSafetyStore:
                 raise HardwareSafetyError("Stale hardware safety operation token.")
             if state['family'] == 'queue':
                 raise HardwareSafetyError('Queue ownership must be completed through its coordinator after all participating outputs are verified.')
-            if _canonical(state["profile"]) != _canonical(profile):
+            if not reboot_recovery:
+                wiring_error = _relay_wiring_recovery_error(state["family"], state["profile"], profile, check_file=True)
+                if wiring_error:
+                    raise wiring_error
+            if not _same_station_profile(state, profile):
                 if has_legacy_relay_profile(state["profile"]):
                     raise HardwareSafetyError(RELAY_WIRING_CHANGED)
                 raise HardwareSafetyError("Station wiring/calibration changed; the original station must be recovered.")
@@ -223,8 +281,12 @@ class HardwareSafetyStore:
         state = self.read()
         if not state or state["status"] == "verified":
             return None
-        if profile is not None and _canonical(state["profile"]) != _canonical(profile):
-            if has_legacy_relay_profile(state["profile"]):
-                raise HardwareSafetyError(RELAY_WIRING_CHANGED)
-            raise HardwareSafetyError("Station wiring/calibration changed; restore the latched station profile before recovery.")
+        if profile is not None:
+            wiring_error = _relay_wiring_recovery_error(state["family"], state["profile"], profile, check_file=True)
+            if wiring_error:
+                raise wiring_error
+            if not _same_station_profile(state, profile):
+                if has_legacy_relay_profile(state["profile"]):
+                    raise HardwareSafetyError(RELAY_WIRING_CHANGED)
+                raise HardwareSafetyError("Station wiring/calibration changed; restore the latched station profile before recovery.")
         return state

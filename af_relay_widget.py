@@ -1,48 +1,118 @@
-"""Six-bit relay mask editor shared by the station settings and AF tools."""
+﻿"""Read-only station wiring and the shared offline role editor."""
 
 from PySide6 import QtCore, QtWidgets
 
 from .af_relay_settings import relay_mask_bits
+from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
+from .relay_wiring import ROLE_LABELS, RelayWiring, load_relay_wiring, relay_wiring_path, save_relay_wiring
 
 
-class RelayMaskControl(QtWidgets.QWidget):
-    valueChanged = QtCore.Signal(int)
+def wiring_words(wiring):
+    return "\n".join(
+        f"{label} = bits {relay_mask_bits(mask)} ({mask})" if mask else f"{label}: none"
+        for label, mask in (("Axial", wiring.axial_mask), ("Transverse", wiring.transverse_mask),
+                            ("IRM", wiring.irm_mask))
+    )
 
-    def __init__(self, coil: str, default: int, *, stacked: bool = False):
-        super().__init__()
-        self._coil = coil
-        layout = QtWidgets.QVBoxLayout(self) if stacked else QtWidgets.QHBoxLayout(self)
+
+class RelayRoleTable(QtWidgets.QTableWidget):
+    def __init__(self, roles, parent=None):
+        super().__init__(6, 2, parent)
+        self.setHorizontalHeaderLabels(["Output", "Role"])
+        self.horizontalHeader().setStretchLastSection(True)
+        self.verticalHeader().hide()
+        self.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        for bit, role in enumerate(roles):
+            self.setItem(bit, 0, QtWidgets.QTableWidgetItem(f"Bit {bit}"))
+            combo = QtWidgets.QComboBox()
+            combo.setAccessibleName(f"Relay bit {bit} role")
+            for key, label in ROLE_LABELS.items():
+                combo.addItem(label, key)
+            combo.setCurrentIndex(combo.findData(role))
+            self.setCellWidget(bit, 1, combo)
+        self.setMinimumHeight(self.horizontalHeader().sizeHint().height() + 6 * self.rowHeight(0) + 4)
+
+    def roles(self):
+        return tuple(self.cellWidget(bit, 1).currentData() for bit in range(6))
+
+
+class RelayWiringSummary(QtWidgets.QWidget):
+    wiring_changed = QtCore.Signal()
+
+    def __init__(self, parent=None, *, legacy=None):
+        super().__init__(parent)
+        self.legacy = legacy or {}
+        layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        bit_row = QtWidgets.QHBoxLayout()
-        bit_row.setSpacing(4)
-        layout.addLayout(bit_row)
-        self._bits = []
-        for bit in range(6):
-            box = QtWidgets.QCheckBox(str(bit))
-            box.setAccessibleName(f"{coil} AF relay bit {bit}")
-            box.toggled.connect(self._update)
-            self._bits.append(box)
-            bit_row.addWidget(box)
-        if stacked:
-            bit_row.addStretch()
-        self._readout = QtWidgets.QLabel()
-        layout.addWidget(self._readout)
-        if not stacked:
-            layout.addStretch()
-        self.setValue(default)
+        self.summary = QtWidgets.QLabel()
+        self.summary.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        button = QtWidgets.QPushButton("Edit wiring...")
+        button.clicked.connect(self.edit)
+        layout.addWidget(button, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
+        self._watcher = QtCore.QFileSystemWatcher(self)
+        try:
+            self._watcher.addPath(str(relay_wiring_path().parent))
+        except OSError:
+            pass
+        self._watcher.directoryChanged.connect(self.refresh)
+        self.refresh()
 
-    def value(self) -> int:
-        return sum(1 << bit for bit, box in enumerate(self._bits) if box.isChecked())
+    def showEvent(self, event):
+        self.refresh()
+        super().showEvent(event)
 
-    def setValue(self, mask: int) -> None:
-        mask = mask if type(mask) is int and 0 <= mask <= 63 else 0
-        for bit, box in enumerate(self._bits):
-            with QtCore.QSignalBlocker(box):
-                box.setChecked(bool(mask & (1 << bit)))
-        self._update()
+    def refresh(self):
+        try:
+            wiring = load_relay_wiring(self.legacy)
+        except ValueError as exc:
+            self.summary.setText(f"Relay wiring needs confirmation. {exc}")
+            return
+        roles = ", ".join(f"{bit} {ROLE_LABELS[role]}" for bit, role in enumerate(wiring.roles))
+        status = (f"Confirmed by {wiring.confirmed_by or 'operator'} at {wiring.confirmed_utc}"
+                  if wiring.confirmed else "Needs confirmation in the ADwin tester")
+        self.summary.setText(f"{status}\n{roles}\n{wiring_words(wiring)}")
 
-    def _update(self) -> None:
-        mask = self.value()
-        self._readout.setText(f"{self._coil}: bits {relay_mask_bits(mask)} (word {mask})")
-        self.valueChanged.emit(mask)
+    def edit(self):
+        try:
+            original = load_relay_wiring(self.legacy)
+        except ValueError:
+            original = None
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Edit station relay wiring")
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(QtWidgets.QLabel("Save the proposed roles, then confirm them on the board in ADwin tester."))
+        table = RelayRoleTable((original or RelayWiring()).roles, dialog)
+        layout.addWidget(table)
+        error = QtWidgets.QLabel()
+        error.setWordWrap(True)
+        layout.addWidget(error)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Save
+                                             | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
+
+        def save():
+            try:
+                proposal = RelayWiring(table.roles(), source="offline")
+                store = HardwareSafetyStore(default_safety_path())
+                with store.operation_lease():
+                    if store.pending() is not None:
+                        raise HardwareSafetyError("Recover the pending hardware operation before editing relay wiring.")
+                    try:
+                        current = load_relay_wiring(self.legacy)
+                    except ValueError:
+                        current = None
+                    if current != original:
+                        raise ValueError("Station wiring changed. Reopen Edit wiring to use the current roles.")
+                    save_relay_wiring(proposal)
+            except (ValueError, OSError, HardwareSafetyError) as exc:
+                error.setText(str(exc))
+                return
+            dialog.accept()
+
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        if dialog.exec():
+            self.refresh()
+            self.wiring_changed.emit()

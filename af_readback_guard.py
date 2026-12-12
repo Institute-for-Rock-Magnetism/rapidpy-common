@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import median
 from threading import Lock
 
-from .af_relay_settings import station_relay_masks, valid_relay_masks
+from .af_relay_settings import RELAY_MASK_KEYS, station_relay_masks, valid_relay_masks
 
 
 _RATIO_DRIFT_TOLERANCE = .30
@@ -225,14 +225,16 @@ def load_guard_station(board):
     """Match standalone tuning to the configured station wiring before arming."""
     try:
         cfg = json.loads(station_config_path().read_text(encoding="utf-8"))["af_demag"]
-        masks = station_relay_masks(cfg)
+        wiring = board.relay_wiring() if getattr(board, "station_bound", False) else None
+        masks = (wiring.axial_mask, wiring.transverse_mask) if wiring is not None else station_relay_masks(cfg)
         if not valid_relay_masks(*masks):
             raise ValueError("Station AF relay masks must be distinct integer output words in 1..63.")
         if (int(cfg.get("board") or 1), cfg.get("ramp_dac_chan", 1), cfg.get("monitor_adc_chan"),
                 *masks) != (
                 board.board_num, board.ramp_dac_chan, board.monitor_adc_chan, board.axial_relay_mask, board.trans_relay_mask):
             raise ValueError("AF Tuner board, DAC, ADC and coil relays must match the station settings.")
-        return cfg
+        return dict({key: value for key, value in cfg.items() if key not in RELAY_MASK_KEYS},
+                    axial_relay_mask=masks[0], transverse_relay_mask=masks[1])
     except (OSError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError("AF Tuner requires station settings with AF wiring and DAC voltage limits.") from exc
 

@@ -11,10 +11,14 @@ import re
 import uuid
 
 from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
+from .adwin_af import AdwinRelayInterlockError
 
 
 def station_profile(controller):
-    return {"adwin_board": asdict(controller.board), "limits": asdict(controller.limits)}
+    board = asdict(controller.board)
+    if getattr(controller.board, "wiring", None) is not None:
+        board["wiring"] = controller.board.wiring.to_dict()
+    return {"adwin_board": board, "limits": asdict(controller.limits)}
 
 
 @dataclass(frozen=True)
@@ -130,7 +134,7 @@ def recover_af_diagnostic_by_boot(controller, *, store=None):
     ``recover_af_diagnostic`` (which never boots) cannot verify it. Booting the
     ADwin resets its DAC and digital outputs; the pending operation is closed
     only after ``recover_safe_field`` reads the outputs back as off. The latched
-    station profile must match, and main-app treatments are never touched.
+    hardware binding must match, even if the relay map changed.
     """
     store = store if store is not None else HardwareSafetyStore(default_safety_path())
     profile = station_profile(controller)
@@ -140,7 +144,19 @@ def recover_af_diagnostic_by_boot(controller, *, store=None):
             raise HardwareSafetyError("Recover the unfinished main-app treatment from the main app.")
         if pending is None:
             raise HardwareSafetyError("No unfinished ADwin diagnostic to recover by reboot.")
-        pending = store.pending(profile)
+        saved_profile = pending["profile"]
+        saved_board = saved_profile.get("adwin_board", {})
+        if saved_board.get("station_bound") and profile["adwin_board"].get("station_bound"):
+            # Explicit reboot and verification only write zeros. Compare the
+            # physical binding and retain the original wiring in the record.
+            wiring_fields = {"wiring", "wiring_error", "axial_relay_mask", "trans_relay_mask"}
+            def binding(snapshot):
+                return dict(snapshot, adwin_board={key: value for key, value in snapshot["adwin_board"].items()
+                                                  if key not in wiring_fields})
+            if binding(saved_profile) != binding(profile):
+                store.pending(profile)
+        else:
+            store.pending(profile)
         error, observations = "", []
         try:
             controller.boot_board()
@@ -155,7 +171,7 @@ def recover_af_diagnostic_by_boot(controller, *, store=None):
         operation = dict(pending["plan"], recovered_by="explicit_board_boot")
         record = _record(operation, "", error, recovery=True, observations=observations)
         publish_diagnostic_record(store, record)
-        store.finish(pending["token"], profile, record)
+        store.finish(pending["token"], saved_profile, record, reboot_recovery=True)
         if error:
             raise HardwareSafetyError(f"ADwin reboot recovery failed: {error}")
         return record
@@ -191,6 +207,11 @@ class ManualAdwinDiagnostic:
             result = action()
             self._observations.append({"request": snapshot, "result": result})
             return result
+        except AdwinRelayInterlockError as exc:
+            self._observations.append({"request": snapshot, "refused": str(exc)})
+            if starting:
+                self.close(type(exc), exc, exc.__traceback__)
+            raise
         except BaseException as exc:
             self.close(type(exc), exc, exc.__traceback__)
             raise

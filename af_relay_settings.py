@@ -33,6 +33,12 @@ def station_relay_masks(settings):
     )
 
 
+def relay_migration_settings(settings):
+    keys = (*RELAY_MASK_KEYS, *LEGACY_RELAY_KEYS, "axial_relay_mask",
+            "transverse_relay_mask", "trans_relay_mask")
+    return {key: settings[key] for key in keys if key in settings}
+
+
 def valid_relay_masks(axial, transverse):
     return (type(axial) is int and type(transverse) is int
             and 1 <= axial <= 63 and 1 <= transverse <= 63 and axial != transverse)

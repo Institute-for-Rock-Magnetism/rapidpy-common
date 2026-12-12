@@ -28,7 +28,7 @@ from time import sleep
 from typing import Callable, Sequence
 from uuid import uuid4
 
-from .af_relay_settings import station_relay_masks
+from .relay_wiring import load_relay_wiring
 
 
 _LOG = logging.getLogger(__name__)
@@ -117,9 +117,10 @@ def _standalone_calibration(metadata: dict, path: Path) -> dict | None:
         if path.stat().st_mtime_ns != modified or not config.get("enabled") or config.get("system", "").upper() != "ADWIN":
             return None
         coil = metadata["coil"]
+        wiring = load_relay_wiring(config)
         if (int(config.get("board") or 1) != metadata["board"]
                 or config.get("monitor_adc_chan") != metadata["monitor_adc_chan"]
-                or station_relay_masks(config) != (metadata["axial_relay_mask"], metadata["transverse_relay_mask"])
+                or (wiring.axial_mask, wiring.transverse_mask) != (metadata["axial_relay_mask"], metadata["transverse_relay_mask"])
                 or not config.get(f"{coil}_calibrated")
                 or not math.isclose(float(config[f"{coil}_frequency_hz"]), metadata["ramp"]["sine_freq_hz"], rel_tol=1e-6)):
             return None

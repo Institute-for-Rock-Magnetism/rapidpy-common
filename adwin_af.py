@@ -4,22 +4,26 @@ import ctypes
 from array import array
 import logging
 import math
+import operator
 import os
 import platform
 import shutil
 import struct
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from queue import SimpleQueue
-from threading import Thread
+from threading import RLock, Thread
 from typing import Callable, Optional
 
 from .af_history import (firing_observation_active, firing_waveform_requested, mark_firing_start, record_firing_details,
                          retain_firing_adc, retain_firing_dac)
 from .af_readback_guard import AfCommissioningGuard, AfReadbackAbort, AfReadbackGuard
 from .af_relay_settings import AXIAL_RELAY_MASK, TRANSVERSE_RELAY_MASK, valid_relay_masks
+from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
+from .relay_wiring import RelayWiring, load_relay_wiring, relay_wiring_path, require_confirmed_wiring
 
 
 def default_sineout_process_file() -> str:
@@ -185,6 +189,10 @@ class AdwinError(RuntimeError):
     """Raised when ADWIN board operations fail."""
 
 
+class AdwinRelayInterlockError(AdwinError):
+    """A relay request was refused before changing any output."""
+
+
 class AdwinRampCancelled(AdwinError):
     """The AF ramp stopped cooperatively."""
 
@@ -204,9 +212,49 @@ class AdwinBoardConfig:
     process_num: int = 1
     axial_relay_mask: int = AXIAL_RELAY_MASK
     trans_relay_mask: int = TRANSVERSE_RELAY_MASK
+    wiring: RelayWiring | dict | None = None
+    station_bound: bool = False
+    wiring_error: str = ""
 
     def __post_init__(self) -> None:
+        if isinstance(self.wiring, dict):
+            self.wiring = RelayWiring(**self.wiring)
+        if self.wiring is not None:
+            self.axial_relay_mask = self.wiring.axial_mask
+            self.trans_relay_mask = self.wiring.transverse_mask
         self.validate_relay_masks()
+
+    @classmethod
+    def for_station(cls, *, legacy=None, **settings):
+        try:
+            wiring = load_relay_wiring(legacy)
+        except ValueError as exc:
+            return cls(station_bound=True, wiring_error=str(exc), **settings)
+        return cls(wiring=wiring, station_bound=True, **settings)
+
+    def current_relay_wiring(self):
+        if not self.station_bound:
+            if self.wiring_error:
+                raise ValueError(self.wiring_error)
+            return self.wiring
+        legacy = {"axial_relay_mask": self.axial_relay_mask, "trans_relay_mask": self.trans_relay_mask}
+        try:
+            return load_relay_wiring(legacy)
+        except ValueError as exc:
+            raise ValueError(f"Invalid station relay wiring ({relay_wiring_path()}): {exc}") from exc
+
+    def relay_wiring(self):
+        current = self.current_relay_wiring()
+        if current != self.wiring:
+            require_confirmed_wiring(current)
+            raise ValueError("Station relay wiring changed. Reload it before using outputs.")
+        return current
+
+    def require_confirmed_wiring(self):
+        try:
+            require_confirmed_wiring(self.relay_wiring())
+        except ValueError as exc:
+            raise AdwinError(str(exc)) from exc
 
     def validate_relay_masks(self) -> None:
         if not valid_relay_masks(self.axial_relay_mask, self.trans_relay_mask):
@@ -227,6 +275,7 @@ class AdwinAfPauseConstants:
     boot_to_init_s: float = 0.3
     init_to_run_s: float = 0.3
     end_to_outputs_s: float = 0.3
+    relay_settle_s: float = 1.0
 
 
 @dataclass(slots=True)
@@ -427,18 +476,71 @@ class _AdwinDll:
         self.ADGetErrorText.restype = ctypes.c_long
 
 
+class _RelaySequence:
+    def __init__(self):
+        self.lock = RLock()
+        # An explicit off request cancels older selections, including during settling.
+        self.off_generation = 0
+        # A controller's DAC acknowledgements expire when another controller writes or boots.
+        self.dac_revisions = {1: 0, 2: 0}
+
+
 class AdwinAFController:
     # ±10 V range, 16-bit (0..65535, 32768 = 0 V)
     _COUNTS_PER_VOLT: float = 32768.0 / 10.0
+    _output_lock = RLock()
+    _relay_sequences = {}
 
     def __init__(self, board: Optional[AdwinBoardConfig] = None, limits: Optional[AdwinCoilLimits] = None) -> None:
-        self.board = board or AdwinBoardConfig()
+        self.board = board or AdwinBoardConfig.for_station()
         self.limits = limits or AdwinCoilLimits()
         self._dll = _AdwinDll()
+        self._dac_values = {}
+        self._dac_revisions = {}
+        self._process_running = False
+        self._relay_confirmation = None
 
     @property
     def _dev(self) -> int:
         return int(self.board.board_num)
+
+    @property
+    def _relay_sequence(self):
+        with self._output_lock:
+            if self._dev not in self._relay_sequences:
+                self._relay_sequences[self._dev] = _RelaySequence()
+            return self._relay_sequences[self._dev]
+
+    def reload_confirmed_wiring(self, *, operation_active=False, required=True, safety_path=None):
+        """Refresh the controller's station snapshot before taking output ownership."""
+        with self._output_lock:
+            board = self.board
+            try:
+                current = board.current_relay_wiring()
+                require_confirmed_wiring(current)
+            except ValueError as exc:
+                if required:
+                    raise AdwinError(str(exc)) from exc
+                return
+            if current == board.wiring and not board.wiring_error:
+                return
+            busy = "Station relay wiring changed while a hardware operation is pending or active. Recover or finish it before reloading wiring."
+            if (operation_active or getattr(self, "_process_running", False)
+                    or any(getattr(self, "_dac_values", {}).values())):
+                raise AdwinError(busy)
+            store = HardwareSafetyStore(safety_path if safety_path is not None else default_safety_path())
+            try:
+                with store.operation_lease():
+                    if store.pending() is not None:
+                        raise AdwinError(busy)
+                    current = board.current_relay_wiring()
+                    require_confirmed_wiring(current)
+                    self.board = replace(board, wiring=current, wiring_error="")
+            except HardwareSafetyError as exc:
+                raise AdwinError(busy if "Another process" in str(exc) else str(exc)) from exc
+            except ValueError as exc:
+                if required:
+                    raise AdwinError(str(exc)) from exc
 
     def _resolve_file(self, filename: str) -> str:
         """Resolve *filename* relative to bin_folder (or auto-detected ADwin BTL folder)."""
@@ -470,6 +572,23 @@ class AdwinAFController:
 
     def boot_board(self) -> None:
         """Boot the ADwin board using the configured BTL file."""
+        with self._output_lock:
+            self._dac_values = {}
+            sequence = self._relay_sequence
+            sequence.off_generation += 1
+            for channel in (1, 2):
+                sequence.dac_revisions[channel] += 1
+            self._boot_board()
+            self._process_running = False
+
+    def boot_for_relay_selection(self):
+        with self._relay_sequence.lock:
+            self._require_idle_relays(require_zero=False)
+            self.boot_board()
+            for channel in (1, 2):
+                self.set_dac(channel, 0.0)
+
+    def _boot_board(self) -> None:
         boot_path = self._resolve_file(self.board.boot_file)
         if not Path(boot_path).is_file():
             raise AdwinError(
@@ -489,6 +608,10 @@ class AdwinAFController:
         1 is running, 0 stopped and -1 absent. Acknowledgements and status
         are both checked before disabling the ramp DAC and coil relays.
         """
+        with self._output_lock:
+            return self._recover_safe_field(clear_relays)
+
+    def _recover_safe_field(self, clear_relays) -> int:
         if type(clear_relays) is not bool:
             raise ValueError('Relay recovery permission must be explicit.')
         errors, observations = [], []
@@ -522,6 +645,7 @@ class AdwinAFController:
                 errors.append(f"DAC {channel} reset: {exc}")
         if errors:
             raise AdwinError("; ".join(errors))
+        self._process_running = False
         self.last_safe_field_recovery['outputs_zero_confirmed'] = True
         if not clear_relays:
             observations.append(dict(action='relay_clear_withheld'))
@@ -539,9 +663,30 @@ class AdwinAFController:
         return 0
 
     def clear_all_processes(self) -> None:
-        for proc in range(1, 11):
-            self._dll.ADB_Stop(proc, self._dev)
-            self._dll.Clear_Process(proc, self._dev)
+        with self._output_lock:
+            for proc in range(1, 11):
+                self._dll.ADB_Stop(proc, self._dev)
+                self._dll.Clear_Process(proc, self._dev)
+            if getattr(self, "_process_running", False):
+                if self.get_par(-100 + self.board.process_num) not in {-1, 0}:
+                    raise AdwinError("ADwin process stop was not verified.")
+                self._process_running = False
+
+    def _start_output_process(self, channel: int, relay_word: int) -> None:
+        with self._relay_sequence.lock, self._output_lock:
+            self._require_idle_relays()
+            actual = self.get_digout()
+            if actual != relay_word:
+                raise AdwinError("Relay readback changed before starting the ADwin output process.")
+            if actual:
+                self.board.require_confirmed_wiring()
+            self._process_running = True
+            self._dac_values = dict(getattr(self, "_dac_values", {}))
+            self._dac_values[channel] = math.inf
+            self._relay_sequence.dac_revisions[channel] += 1
+            ret = int(self._dll.ADB_Start(self.board.process_num, self._dev))
+            if ret != 0:
+                raise AdwinError(f"Start_Process({self.board.process_num}) failed with code {ret}.")
 
     def load_process(self) -> None:
         process_path = self._resolve_file(self.board.process_file)
@@ -575,24 +720,101 @@ class AdwinAFController:
         return value
 
     def set_digout(self, value: int) -> None:
-        value = int(value)
-        if not 0 <= value <= 0x3F:
-            raise AdwinError("ADwin-light-16 digital output word must be in 0..63; outputs cannot be silently masked.")
+        value = self._relay_word(value)
+        sequence = self._relay_sequence
+        if value == 0:
+            with self._output_lock:
+                sequence.off_generation += 1
+                self._write_digout(0)
+            return
+        generation = sequence.off_generation
+        with sequence.lock:
+            self._write_nonzero_relays(value, sequence, generation)
+
+    def _write_nonzero_relays(self, value, sequence, generation, confirmation=None):
+        self.validate_digout(value, _confirmation=confirmation)
+        self._require_idle_relays()
+        self._verify_processes_stopped()
+        with self._output_lock:
+            if sequence.off_generation != generation:
+                raise AdwinRelayInterlockError("Relay selection cancelled by an outputs-off request.")
+            self._require_idle_relays()
+            if confirmation is not None:
+                self._relay_confirmation = None
+            self._write_digout(value)
+
+    def _write_digout(self, value):
         ret = int(self._dll.Set_Digout(value, self._dev))
         if ret != 0:
-            code, text = self._last_error()
-            if code != 0:
-                raise AdwinError(
-                    f"Set_Digout({value}, dev={self._dev}) failed with code {ret}. "
-                    f"ADwin error {code}: {text}"
-                )
-            raise AdwinError(f"Set_Digout({value}, dev={self._dev}) failed with code {ret}.")
+            code, detail = self._last_error()
+            suffix = f" ADwin error {code}: {detail}" if code else ""
+            raise AdwinError(f"Set_Digout({value}, dev={self._dev}) failed with code {ret}.{suffix}")
         self._raise_if_error(f"Set_Digout({value}, dev={self._dev})", raw_return=ret)
 
-    def get_digout(self) -> int:
-        value = int(self._dll.Get_Digout(self._dev))
-        self._raise_if_error(f"Get_Digout(dev={self._dev})", raw_return=value)
+    def _require_idle_relays(self, *, require_zero=True):
+        values = getattr(self, "_dac_values", {})
+        if (getattr(self, "_process_running", False)
+                or any(voltage != 0 for voltage in values.values())):
+            raise AdwinRelayInterlockError("Refused: stop the ADwin process and zero both DACs before switching relays.")
+        if require_zero and (values.keys() != {1, 2}
+                             or getattr(self, "_dac_revisions", {}) != self._relay_sequence.dac_revisions):
+            raise AdwinRelayInterlockError("DAC state is unknown. Zero the DACs or use Recover Outputs Off first.")
+
+    def _verify_processes_stopped(self):
+        for proc in range(1, 11):
+            with self._output_lock:
+                status = self.get_par(-100 + proc)
+            if status not in {-1, 0}:
+                raise AdwinRelayInterlockError(
+                    f"Refused: stop the ADwin process before switching relays (process {proc}, status {status}).")
+
+    def verify_relay_setup_ready(self, *, require_zero=True):
+        self._require_idle_relays(require_zero=require_zero)
+        self._verify_processes_stopped()
+
+    @staticmethod
+    def _relay_word(value):
+        try:
+            if isinstance(value, bool):
+                raise TypeError
+            value = operator.index(value)
+        except TypeError as exc:
+            raise AdwinRelayInterlockError("Digital output word must be an integer in 0..63.") from exc
+        if not 0 <= value <= 0x3F:
+            raise AdwinRelayInterlockError("ADwin-light-16 digital output word must be in 0..63.")
         return value
+
+    def validate_digout(self, value: int, *, _confirmation=None) -> int:
+        value = self._relay_word(value)
+        if value == 0:
+            return value
+        if _confirmation is not None:
+            if (_confirmation is not self._relay_confirmation or value != _confirmation[1]):
+                raise AdwinRelayInterlockError("Relay Wiring Setup confirmation is stale or does not match this word.")
+            return value
+        if value.bit_count() == 1:
+            return value
+        try:
+            wiring = self.board.relay_wiring()
+            require_confirmed_wiring(wiring)
+        except ValueError as exc:
+            raise AdwinRelayInterlockError(str(exc)) from exc
+        axial_specific = wiring.coil_specific("axial")
+        trans_specific = wiring.coil_specific("transverse")
+        if value & axial_specific and value & trans_specific:
+            raise AdwinRelayInterlockError(
+                "Refused: axial and transverse AF coils would both be connected. One amplifier drives one coil set.")
+        if value & wiring.irm_mask and value & wiring.af_mask:
+            raise AdwinRelayInterlockError("Refused: IRM and AF relays cannot be connected together.")
+        if value & wiring.coil_specific("unused") and value & (wiring.af_mask | wiring.irm_mask):
+            raise AdwinRelayInterlockError("Refused: unused outputs can only be combined with other unused outputs.")
+        return value
+
+    def get_digout(self) -> int:
+        with self._output_lock:
+            value = int(self._dll.Get_Digout(self._dev))
+            self._raise_if_error(f"Get_Digout(dev={self._dev})", raw_return=value)
+            return value
 
     def get_digin(self) -> int:
         read = self._dll._dll.Get_Digin
@@ -626,6 +848,23 @@ class AdwinAFController:
             raise AdwinError("ADwin-light-16 DAC channel must be 1 or 2.")
         if isinstance(voltage, bool) or not math.isfinite(float(voltage)) or not -10 <= voltage <= 10:
             raise AdwinError("DAC voltage must be finite and within +/-10 V; it cannot be clipped.")
+        with (self._relay_sequence.lock if voltage else nullcontext()), self._output_lock:
+            if voltage and (relay_word := self.get_digout()):
+                try:
+                    self.board.require_confirmed_wiring()
+                except AdwinError as exc:
+                    raise AdwinRelayInterlockError(str(exc)) from exc
+                self.validate_digout(relay_word)
+            self._dac_values = dict(getattr(self, "_dac_values", {}))
+            self._dac_values[channel] = math.inf
+            revisions = self._relay_sequence.dac_revisions
+            revisions[channel] += 1
+            self._write_dac(channel, voltage)
+            self._dac_values[channel] = float(voltage)
+            self._dac_revisions = dict(getattr(self, "_dac_revisions", {}))
+            self._dac_revisions[channel] = revisions[channel]
+
+    def _write_dac(self, channel: int, voltage: float) -> None:
         count = self.voltage_to_count(voltage)
         ret = int(self._dll.Set_DAC(int(channel), int(count), self._dev))
         if ret != 0:
@@ -652,26 +891,63 @@ class AdwinAFController:
     def set_af_relays(self, active_coil: str, one_chan_on: bool = True) -> int:
         """Select an exclusive AF relay mask, retaining the old call signature."""
         key = active_coil.strip().lower()
-        if key == "axial":
-            mask = self.board.axial_relay_mask
-        elif key == "transverse":
-            mask = self.board.trans_relay_mask
-        elif key in {"none", "off", ""}:
-            self.boot_board()
-            self.set_digout(0)
-            if self.get_digout() != 0:
-                raise AdwinError("AF relay-off readback did not match.")
+        if key in {"none", "off", ""}:
+            self._verify_af_relays_off()
             return 0
-        else:
+        if key not in {"axial", "transverse"}:
             raise AdwinError(f"Unsupported coil {active_coil!r}; expected axial/transverse.")
+        self.board.require_confirmed_wiring()
+        mask = self.board.axial_relay_mask if key == "axial" else self.board.trans_relay_mask
+        return self._select_relay_word(mask)
 
-        self.board.validate_relay_masks()
-        self.boot_board()
-        self.set_digout(mask)
-        time.sleep(1.0)
-        if self.get_digout() != mask:
-            raise AdwinError("Selected AF coil relay readback did not match.")
-        return mask
+    def _select_relay_word(self, mask, confirmation=None):
+        sequence = self._relay_sequence
+        generation = sequence.off_generation
+        with sequence.lock:
+            self.validate_digout(mask, _confirmation=confirmation)
+            self._require_idle_relays()
+            if confirmation is None and self.get_digout() == mask:
+                return mask
+            with self._output_lock:
+                if sequence.off_generation != generation:
+                    raise AdwinRelayInterlockError("Relay selection cancelled by an outputs-off request.")
+                self._write_digout(0)
+            self._read_relays_off()
+            time.sleep(AdwinAfPauseConstants().relay_settle_s)
+            try:
+                self._write_nonzero_relays(mask, sequence, generation, confirmation)
+                time.sleep(AdwinAfPauseConstants().relay_settle_s)
+                if self.get_digout() != mask:
+                    raise AdwinError("Selected AF coil relay readback did not match.")
+            except Exception as exc:
+                try:
+                    self._verify_af_relays_off()
+                except Exception as cleanup_error:
+                    raise AdwinError(f"{exc} Relay clear failed: {cleanup_error}") from exc
+                raise
+            return mask
+
+    def _verify_af_relays_off(self):
+        self.set_digout(0)
+        self._read_relays_off()
+
+    def _read_relays_off(self):
+        if self.get_digout() != 0:
+            raise AdwinError("AF relay-off readback did not match.")
+
+    def confirm_relay_wiring_selection(self, wiring: RelayWiring, coil: str) -> int:
+        """Authorize one proposed coil word during the wizard's confirmation step."""
+        wiring.require_known_roles()
+        if coil not in {"axial", "transverse"}:
+            raise AdwinError("Relay Wiring Setup must select axial or transverse AF.")
+        mask = wiring.axial_mask if coil == "axial" else wiring.transverse_mask
+        with self._relay_sequence.lock:
+            token = (object(), mask)
+            self._relay_confirmation = token
+            try:
+                return self._select_relay_word(mask, token)
+            finally:
+                self._relay_confirmation = None
 
     def _coil_limits(self, coil: str) -> tuple[float, float]:
         key = coil.strip().lower()
@@ -718,6 +994,7 @@ class AdwinAFController:
             events.put(None)
 
     def _run_ramp(self, request, timeout_s, *, should_cancel, capture_monitor_peak, guard, observe=None):
+        self.board.require_confirmed_wiring()
         self.last_ramp_times = None
         for name in ("slope_up", "slope_down", "sine_freq_hz", "io_rate_hz"):
             value = getattr(request, name)
@@ -745,8 +1022,8 @@ class AdwinAFController:
         if guard is not None:
             drive_limit, ramp_limit = guard.register_limits(request, ramp_limit)
         pauses = AdwinAfPauseConstants()
-        self.boot_board()
-        self.set_af_relays(request.active_coil, one_chan_on=True)
+        self.boot_for_relay_selection()
+        relay_word = self.set_af_relays(request.active_coil, one_chan_on=True)
         self.clear_all_processes()
         time.sleep(pauses.boot_to_init_s)
         self.load_process()
@@ -774,9 +1051,7 @@ class AdwinAFController:
             record_firing_details(self, guard_mode=guard.mode, guard=guard.evidence(), programmed_drive_v=drive_limit,
                                   programmed_overramp_v=ramp_limit)
         mark_firing_start(self)
-        ret = int(self._dll.ADB_Start(self.board.process_num, self._dev))
-        if ret != 0:
-            raise AdwinError(f"Start_Process({self.board.process_num}) failed with code {ret}.")
+        self._start_output_process(self.board.ramp_dac_chan, relay_word)
 
         start = time.monotonic()
         try:
@@ -852,6 +1127,7 @@ class AdwinAFController:
         self._complete_readback_guard(guard, result.monitor_peak_v, result.ramp_peak_v)
 
         self.clear_all_processes()
+        self.set_dac(self.board.ramp_dac_chan, 0.0)
         time.sleep(pauses.after_clear_s)
         self.last_ramp_times = started_at, ended_at
         if observe is not None:
@@ -912,24 +1188,27 @@ class AdwinAFController:
         bulk-reads the captured arrays from DATA_31 / DATA_32 after completion.
         """
         estimated_s = validate_dense_capture_request(request)
+        coil = request.active_coil.strip().lower()
+        if coil != "off":
+            self.board.require_confirmed_wiring()
         timeout_s = max(30.0, estimated_s + 10.0) if timeout_s is None else float(timeout_s)
         if not math.isfinite(timeout_s) or timeout_s < estimated_s:
             raise AdwinError("Dense capture timeout is shorter than its planned ramp/hold/down duration.")
         if should_stop is not None and should_stop():
             raise AdwinError("Dense capture cancelled before output initialization.")
-        if request.active_coil != "off" and request.diagnostic_ceiling_v is None and request.amplitude_v > self._coil_limits(request.active_coil)[0]:
+        if coil != "off" and request.diagnostic_ceiling_v is None and request.amplitude_v > self._coil_limits(coil)[0]:
             raise AdwinError("Dense capture amplitude exceeds the selected coil's configured ramp limit.")
         drive_limit, ramp_limit = request.amplitude_v, 10.0
         if guard is not None:
-            local_limit, _ = self._coil_limits(request.active_coil)
+            local_limit, _ = self._coil_limits(coil)
             ramp = AdwinRampRequest(request.ramp_up_slope_vps, request.ramp_down_slope_vps, request.amplitude_v,
                                    request.sine_freq_hz, request.amplitude_v, request.active_coil,
                                    io_rate_hz=request.io_rate_hz)
             drive_limit, ramp_limit = guard.register_limits(ramp, local_limit)
             record_firing_details(self, guard_mode=guard.mode, guard=guard.evidence(), programmed_drive_v=drive_limit,
                                   programmed_overramp_v=ramp_limit)
-        self.boot_board()
-        self.set_af_relays(request.active_coil, one_chan_on=True)
+        self.boot_for_relay_selection()
+        relay_word = self.set_af_relays(coil, one_chan_on=True)
         self.clear_all_processes()
         self.load_process()
 
@@ -956,9 +1235,7 @@ class AdwinAFController:
         self.set_par(38, 1)  # ramp down using number of periods
 
         mark_firing_start(self)
-        ret = int(self._dll.ADB_Start(self.board.process_num, self._dev))
-        if ret != 0:
-            raise AdwinError(f"Start_Process({self.board.process_num}) failed with code {ret}.")
+        self._start_output_process(request.dac_chan, relay_word)
 
         start = time.monotonic()
         while True:
@@ -1016,6 +1293,7 @@ class AdwinAFController:
         time_s = [i * timestep_s for i in range(len(adc_v))]
 
         self.clear_all_processes()
+        self.set_dac(request.dac_chan, 0.0)
         return AdwinDenseCaptureResult(
             time_s=time_s,
             dac_v=dac_v,
