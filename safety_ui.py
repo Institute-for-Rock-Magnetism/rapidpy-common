@@ -14,16 +14,9 @@ class SafetyBanner(QtWidgets.QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("safetyBanner")
-        self.setStyleSheet("""
-            QFrame#safetyBanner {
-                background-color: #ffedd5;
-                border: 1px solid #b45309;
-                border-radius: 6px;
-            }
-            QFrame#safetyBanner QLabel { color: #7c2d12; }
-        """)
         self.label = QtWidgets.QLabel()
         self.label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.label.setWordWrap(True)
         self.recover_button = QtWidgets.QPushButton("Recover now")
         self.recover_button.clicked.connect(self.recover_requested)
         layout = QtWidgets.QHBoxLayout(self)
