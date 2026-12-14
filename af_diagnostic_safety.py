@@ -11,7 +11,7 @@ import re
 import uuid
 
 from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
-from .adwin_af import AdwinRelayInterlockError
+from .adwin_af import AdwinBoardConfig, AdwinRelayInterlockError
 from .relay_wiring import RelayWiring
 
 
@@ -88,28 +88,42 @@ def _cutoff_evidence(controller):
 def af_diagnostic_operation(controller, operation, *, store=None):
     """Journal before field I/O; always stop/zero/read back before release."""
     store = store if store is not None else HardwareSafetyStore(default_safety_path())
-    profile = station_profile(controller)
     with store.operation_lease():
-        token = store.begin("af_diagnostic", operation, profile, sample_id="diagnostic")
-        error = ""
-        observations = []
-        try:
+        # A different app can publish wiring between worker preparation and
+        # lease acquisition. Refuse before latching an obsolete profile.
+        if isinstance(controller.board, AdwinBoardConfig) and controller.board.station_bound:
+            controller.board.relay_wiring()
+        with _leased_diagnostic(controller, operation, store) as observations:
             yield observations
-        except BaseException as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            raise
-        finally:
-            cleanup_error = ""
-            try:
-                controller.recover_safe_field(**_setup_options(operation))
-            except Exception as exc:
-                cleanup_error = str(exc) or type(exc).__name__
-            observations.extend(_cutoff_evidence(controller))
-            record = _record(operation, error, cleanup_error, observations=observations)
-            publish_diagnostic_record(store, record)
-            store.finish(token, profile, record)
-            if cleanup_error:
-                raise HardwareSafetyError(f"AF diagnostic output recovery failed: {cleanup_error}")
+
+
+@contextmanager
+def _leased_diagnostic(controller, operation, store, *, setup=None):
+    """Caller holds the operation lease through verification and publication."""
+    profile = station_profile(controller)
+    token = store.begin("af_diagnostic", operation, profile, sample_id="diagnostic")
+    error = ""
+    observations = []
+    try:
+        yield observations
+    except BaseException as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        cleanup_error = ""
+        try:
+            options = _setup_options(operation)
+            if setup is not None and not error and setup.confirmed is not None:
+                options = {"_setup_wiring": setup.confirmed}
+            controller.recover_safe_field(**options)
+        except Exception as exc:
+            cleanup_error = str(exc) or type(exc).__name__
+        observations.extend(_cutoff_evidence(controller))
+        record = _record(operation, error, cleanup_error, observations=observations)
+        publish_diagnostic_record(store, record)
+        store.finish(token, profile, record)
+        if cleanup_error:
+            raise HardwareSafetyError(f"AF diagnostic output recovery failed: {cleanup_error}")
 
 
 def recover_af_diagnostic(controller, *, store=None):
@@ -213,6 +227,12 @@ class ManualAdwinDiagnostic:
     def active(self):
         return self._manager is not None
 
+    def _operation(self, operation):
+        return af_diagnostic_operation(self.controller, operation, store=self.store)
+
+    def _initialize(self, operation):
+        self.controller.recover_safe_field(**_setup_options(operation))
+
     def write(self, request, action):
         # Strict JSON validation precedes lease acquisition and physical I/O.
         snapshot = json.loads(json.dumps(request, allow_nan=False))
@@ -221,12 +241,12 @@ class ManualAdwinDiagnostic:
         starting = self._manager is None
         if starting:
             operation = {"action": "manual_output", "initial_request": snapshot}
-            manager = af_diagnostic_operation(self.controller, operation, store=self.store)
+            manager = self._operation(operation)
             observations = manager.__enter__()
             self._manager, self._observations = manager, observations
         try:
             if starting:
-                self.controller.recover_safe_field(**_setup_options(operation))
+                self._initialize(operation)
             result = action()
             self._observations.append({"request": snapshot, "result": result})
             return result

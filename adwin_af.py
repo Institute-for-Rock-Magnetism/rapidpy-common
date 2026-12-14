@@ -193,6 +193,9 @@ class AdwinRelayInterlockError(AdwinError):
     """A relay request was refused before changing any output."""
 
 
+WIRING_CHANGED = "Relay wiring changed in Relay Wiring Setup; reconnect to use it"
+
+
 class AdwinRampCancelled(AdwinError):
     """The AF ramp stopped cooperatively."""
 
@@ -252,8 +255,11 @@ class AdwinBoardConfig:
     def relay_wiring(self):
         current = self.current_relay_wiring()
         if current != self.wiring:
-            require_confirmed_wiring(current)
-            raise ValueError("Station relay wiring changed. Reload it before using outputs.")
+            try:
+                require_confirmed_wiring(current)
+            except ValueError as exc:
+                raise ValueError(f"{WIRING_CHANGED}. {exc}") from exc
+            raise ValueError(WIRING_CHANGED)
         return current
 
     @property
@@ -263,7 +269,7 @@ class AdwinBoardConfig:
             raise AdwinError(f"Cannot determine relay polarity: {self.wiring_error or 'missing wiring'}")
         return self.wiring or RelayWiring()  # Unbound legacy boards are active-high.
 
-    def checked_output_wiring(self):
+    def checked_output_wiring(self, *, cutoff=False):
         """Never use an idle controller's obsolete off word after a station edit."""
         wiring = self.output_wiring
         if self.station_bound:
@@ -274,7 +280,9 @@ class AdwinBoardConfig:
                 # refuses settlement against a damaged station file.
                 return wiring
             if current.active_low != wiring.active_low:
-                raise AdwinError("Station relay polarity changed. Reload wiring before switching outputs.")
+                raise AdwinError(f"{WIRING_CHANGED}. Relay polarity changed.")
+            if current != wiring and not cutoff:
+                raise AdwinRelayInterlockError(WIRING_CHANGED)
         return wiring
 
     def require_confirmed_wiring(self):
@@ -551,7 +559,8 @@ class AdwinAFController:
                 return
             if current == board.wiring and not board.wiring_error:
                 return
-            busy = "Station relay wiring changed while a hardware operation is pending or active. Recover or finish it before reloading wiring."
+            busy = (f"{WIRING_CHANGED}. Wiring changed while a hardware operation is pending or active. "
+                    "Recover or finish it before reloading wiring.")
             if (operation_active or getattr(self, "_process_running", False)
                     or any(getattr(self, "_dac_values", {}).values())):
                 raise AdwinError(busy)
@@ -772,7 +781,7 @@ class AdwinAFController:
         value = self._relay_word(value)
         sequence = self._relay_sequence
         with self._output_lock:
-            if value == self.board.checked_output_wiring().safe_off_word:
+            if value == self.board.checked_output_wiring(cutoff=True).safe_off_word:
                 sequence.off_generation += 1
                 self._write_digout(value)
                 return
@@ -839,7 +848,7 @@ class AdwinAFController:
             if (_confirmation is not self._relay_confirmation or value != _confirmation[1]):
                 raise AdwinRelayInterlockError("Relay Wiring Setup confirmation is stale or does not match this word.")
             return value
-        logical = self.board.output_wiring.logical_mask(value)
+        logical = self.board.checked_output_wiring().logical_mask(value)
         if logical.bit_count() <= 1:
             return value
         try:
@@ -942,7 +951,7 @@ class AdwinAFController:
         """Select an exclusive AF relay mask, retaining the old call signature."""
         key = active_coil.strip().lower()
         if key in {"none", "off", ""}:
-            return self._verify_af_relays_off(self.board.checked_output_wiring())
+            return self._verify_af_relays_off(self.board.checked_output_wiring(cutoff=True))
         if key not in {"axial", "transverse"}:
             raise AdwinError(f"Unsupported coil {active_coil!r}; expected axial/transverse.")
         self.board.require_confirmed_wiring()
@@ -990,22 +999,53 @@ class AdwinAFController:
 
     def test_relay_setup_bit(self, wiring: RelayWiring, logical: int) -> int:
         """Test only off or one logical bit under the wizard's proposed polarity."""
-        logical = self._relay_word(logical)
-        if logical.bit_count() > 1:
+        return self._test_relay_setup_word(wiring.safe_off_word, wiring.physical_word(self._relay_word(logical)))
+
+    def _test_relay_setup_word(self, off, word, *, previous=None, observe=None):
+        """Physical write for the leased setup session, including break-before-make."""
+        off, word = self._relay_word(off), self._relay_word(word)
+        if (word ^ off).bit_count() > 1:
             raise AdwinRelayInterlockError("Relay Wiring Setup must test one output at a time.")
+
+        def verify(expected):
+            actual = self.get_digout()
+            if observe is not None:
+                observe(expected, actual)
+            if actual != expected:
+                raise AdwinError(f"Relay mismatch. Commanded {expected}, read back {actual}.")
+
         sequence = self._relay_sequence
         generation = sequence.off_generation
         with sequence.lock:
-            if not logical:
+            if previous is not None:
+                old_off, last = previous
+                actual = self.get_digout()
+                if actual != last:
+                    raise AdwinRelayInterlockError(
+                        f"Unexpected relay or IRM activity. Expected {last}, read back {actual}.")
+            else:
+                old_off = last = off
+            # Once polarity has been observed, the earlier "off" level may
+            # actually engage that relay. Break only at the current off word.
+            if word == off or old_off != off or last not in (off, word):
                 self.verify_relay_setup_ready()
-                return self._verify_af_relays_off(wiring)
-            word = wiring.physical_word(logical)
+                with self._output_lock:
+                    if sequence.off_generation != generation:
+                        raise AdwinRelayInterlockError("Relay test cancelled by an outputs-off request.")
+                    self._require_idle_relays()
+                    sequence.off_generation += 1
+                    generation = sequence.off_generation
+                    self._write_digout(off)
+                    verify(off)
+                if off != word:
+                    time.sleep(AdwinAfPauseConstants().relay_settle_s)
+            if word == off:
+                return word
             token = (object(), word)
             self._relay_confirmation = token
             try:
                 self._write_engaged_relays(word, sequence, generation, token)
-                if self.get_digout() != word:
-                    raise AdwinError(f"Relay readback did not match word {word}.")
+                verify(word)
                 return word
             finally:
                 self._relay_confirmation = None
