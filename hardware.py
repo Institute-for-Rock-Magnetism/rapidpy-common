@@ -40,9 +40,10 @@ class MotorControllerConfig:
     meas_pos: int = 950_000
     sample_bottom: int = 425_000
     sample_height: int = 175_000
-    updown_torque_factor: int = 15
+    # VB6 modConfig defaults when [SteppingMotor] lacks the keys.
+    updown_torque_factor: int = 40
     updown_max_torque: int = 32000
-    pickup_torque_throttle: float = 0.6
+    pickup_torque_throttle: float = 0.4
     xy_neg_homing_distance: int = -30_000_000
     xy_pos_homing_distance: int = 30_000_000
     xy_corner_distance: int = -3_000_000
@@ -485,16 +486,20 @@ class MotorSerialClient:
         closed_move: int,
         open_hold: int,
         open_move: int,
+        *,
+        check_reply: bool = True,
     ) -> str:
-        # VB6 SetTorques accepts percentages and converts each to controller
-        # units using the station's configured 100% torque value.
+        # VB6 SetTorques: Integer percentages (CInt rounds half to even, as round
+        # does), PerTorque As Integer = 0.01 * UpDownMaxTorque, where the INI
+        # loader took Int() of UpDownMaxTorque.
         percentages = (closed_hold, closed_move, open_hold, open_move)
-        if any(not 0 <= value <= 100 for value in percentages) or not 0 < self.config.updown_max_torque <= 32767:
+        maximum = math.floor(self.config.updown_max_torque)
+        if any(not 0 <= value <= 100 for value in percentages) or not 0 < maximum <= 32767:
             raise HardwareError("Torque percentages or native maximum torque are invalid.")
-        per_torque = round(.01 * self.config.updown_max_torque)
+        per_torque = round(.01 * maximum)
         closed_hold, closed_move, open_hold, open_move = (round(value) * per_torque for value in percentages)
-        # Checked like a move: a refused torque setting must not pass silently.
-        return self._motion_command(axis, f"149 {closed_hold} {closed_move} {open_hold} {open_move}")
+        return self._motion_command(axis, f"149 {closed_hold} {closed_move} {open_hold} {open_move}",
+                                    check_reply=check_reply)
 
     def move_motor(
         self,
