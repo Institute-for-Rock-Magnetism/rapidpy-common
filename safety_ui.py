@@ -1,11 +1,65 @@
 """Qt widgets and asynchronous window closeout for the shared safety lifecycle."""
 
 import logging
+import signal
 import threading
 
 from PySide6 import QtCore, QtWidgets
 
 from .startup_closeout import CloseoutResult, PendingStatus, SafeStateResult
+
+
+def exec_with_closeout(window, *, modal=False):
+    """Run a field window's normal close protocol for SIGINT and direct Qt exits."""
+    app = QtWidgets.QApplication.instance()
+    interrupted = False
+
+    def interrupt(*_):
+        nonlocal interrupted
+        interrupted = True  # Never interrupt a hardware call or manipulate Qt in the signal handler.
+
+    def poll():
+        nonlocal interrupted
+        if interrupted:
+            interrupted = False
+            window.close()
+
+    def quitting():
+        if not window.isVisible():
+            return
+        if not modal:
+            interrupt()
+            return
+        # A nested dialog owns a lease until exec returns. Wait while Qt
+        # still dispatches events, before the outer event loop unwinds.
+        loop = QtCore.QEventLoop()
+        window.finished.connect(loop.quit)
+        try:
+            window.close()
+            if window.isVisible():
+                loop.exec()
+        finally:
+            window.finished.disconnect(loop.quit)
+
+    timer = QtCore.QTimer()
+    timer.timeout.connect(poll)
+    timer.start(100)
+    previous = signal.signal(signal.SIGINT, interrupt)
+    app.aboutToQuit.connect(quitting)
+    try:
+        if modal:
+            return window.exec()
+        # exit() can unwind exec() without a closeEvent. Resume dispatch
+        # so worker completion, retry and cancel still function.
+        status = app.exec()
+        while window.isVisible():
+            interrupt()
+            status = app.exec() or status
+        return status
+    finally:
+        app.aboutToQuit.disconnect(quitting)
+        signal.signal(signal.SIGINT, previous)
+        timer.stop()
 
 
 class SafetyBanner(QtWidgets.QFrame):
