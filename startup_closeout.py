@@ -12,6 +12,7 @@ APPS = {
     "af_clip_test": ("AF Clip Test", "Recover Outputs Off"),
     "updown_control": ("Up/Down Control", "Recover: Verify Stopped In Place"),
     "changer_xy_control": ("Changer XY Control", "Recover now"),
+    "xyz_control": ("XYZ Control", "Recover now"),
     "dc_motor_control": ("DC Motor Control", "Recover now"),
     "usb234_output_test": ("USB-234 Output Test", "Reset All"),
     "rapid_main": ("RAPID", "Treatment Recovery"),

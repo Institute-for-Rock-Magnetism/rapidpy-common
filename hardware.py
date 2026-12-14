@@ -473,10 +473,13 @@ class MotorSerialClient:
                 scale = abs(float(velocity)) / float(self.config.turning_motor_1rps)
                 use_accel = int(use_accel * scale * 1.1)
 
-        self._check_motion_cancel()
-        self.query_ascii(
-            f"{self._address(axis)}{opcode} {target} {use_accel} {velocity} {stop_enable} {stop_condition}"
-        )
+        # Serialize the last cancellation check with transmission. A concurrent
+        # halt must never overtake a checked but not yet transmitted move.
+        with self._io_lock:
+            self._check_motion_cancel()
+            self.query_ascii(
+                f"{self._address(axis)}{opcode} {target} {use_accel} {velocity} {stop_enable} {stop_condition}"
+            )
         self._observe_twin("request", axis, target, relative_mode, velocity, use_accel)
         if wait_for_stop:
             self.wait_for_motor_stop(axis)
