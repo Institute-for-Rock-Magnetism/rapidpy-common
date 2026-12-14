@@ -278,19 +278,20 @@ class MotorSerialClient:
 
     def _motion_command(self, axis: MotorAxisConfig, body: str, *, check_reply: bool = True) -> str:
         command = self._address(axis) + body
+        name = getattr(axis, "name", "") or command.split(" ", 1)[0]
         try:
             reply = self.query_ascii(command)
         except HardwareError as exc:
             if not check_reply:
                 raise
-            raise HardwareError(f"{axis.name} command {command!r} failed: {exc}") from exc
+            raise HardwareError(f"{name} command {command!r} failed: {exc}") from exc
         # query_ascii also emits the exact TX/RX frames to the evidence hook.
-        _LOG.debug("%s command %r reply %r", axis.name, command, reply)
+        _LOG.debug("%s command %r reply %r", name, command, reply)
         if check_reply:
             if not reply or not reply.strip():
-                raise HardwareError(f"{axis.name} command {command!r}: no reply ({reply!r}).")
+                raise HardwareError(f"{name} command {command!r}: no reply ({reply!r}).")
             if reply.lstrip().startswith("!"):
-                raise HardwareError(f"{axis.name} command {command!r} NAK: {reply!r}")
+                raise HardwareError(f"{name} command {command!r} NAK: {reply!r}")
         return reply
 
     @staticmethod
