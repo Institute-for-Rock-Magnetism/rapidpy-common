@@ -493,9 +493,8 @@ class MotorSerialClient:
             raise HardwareError("Torque percentages or native maximum torque are invalid.")
         per_torque = round(.01 * self.config.updown_max_torque)
         closed_hold, closed_move, open_hold, open_move = (round(value) * per_torque for value in percentages)
-        return self.query_ascii(
-            f"{self._address(axis)}149 {closed_hold} {closed_move} {open_hold} {open_move}"
-        )
+        # Checked like a move: a refused torque setting must not pass silently.
+        return self._motion_command(axis, f"149 {closed_hold} {closed_move} {open_hold} {open_move}")
 
     def move_motor(
         self,
