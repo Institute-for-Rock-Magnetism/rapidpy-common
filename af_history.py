@@ -120,6 +120,7 @@ def _standalone_calibration(metadata: dict, path: Path) -> dict | None:
         wiring = load_relay_wiring(config)
         if (int(config.get("board") or 1) != metadata["board"]
                 or config.get("monitor_adc_chan") != metadata["monitor_adc_chan"]
+                or wiring.safe_off_word != metadata.get("safe_off_word", 0)
                 or (wiring.axial_mask, wiring.transverse_mask) != (metadata["axial_relay_mask"], metadata["transverse_relay_mask"])
                 or not config.get(f"{coil}_calibrated")
                 or not math.isclose(float(config[f"{coil}_frequency_hz"]), metadata["ramp"]["sine_freq_hz"], rel_tol=1e-6)):

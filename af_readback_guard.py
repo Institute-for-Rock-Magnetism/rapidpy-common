@@ -267,6 +267,8 @@ def commissioning_drive_calibration(firings):
             raise ValueError("Commissioning records must include the current AF relay masks.")
         binding = tuple(record[key] for key in ("coil", "board", "process", "process_file", "boot_file", "firmware_version",
                                                 "ramp_dac_chan", "monitor_adc_chan", "axial_relay_mask", "transverse_relay_mask"))
+        # Legacy captures predate per-bit polarity and were all active-high.
+        binding += (record.get("safe_off_word", 0),)
         hz = float(record["ramp"]["sine_freq_hz"])
         if not math.isfinite(hz) or hz <= 0:
             raise ValueError("Commissioning records require a positive frequency.")

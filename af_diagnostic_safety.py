@@ -12,12 +12,11 @@ import uuid
 
 from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
 from .adwin_af import AdwinRelayInterlockError
+from .relay_wiring import RelayWiring
 
 
 def station_profile(controller):
-    board = asdict(controller.board)
-    if getattr(controller.board, "wiring", None) is not None:
-        board["wiring"] = controller.board.wiring.to_dict()
+    board = controller.board.profile()
     return {"adwin_board": board, "limits": asdict(controller.limits)}
 
 
@@ -68,6 +67,23 @@ def publish_diagnostic_record(store, record, *, family="af"):
     return folder
 
 
+def _setup_options(operation):
+    # The station profile stays pinned to the file on disk. The proposed
+    # polarity is journaled before setup starts, including for retry after a crash.
+    request = operation.get("initial_request", {})
+    if (operation.get("action") == "manual_output" and request.get("action") == "wiring_setup_preflight"
+            and request.get("amplifier_drive_off_attested") is True and "wiring" in request):
+        return {"_setup_wiring": RelayWiring(**request["wiring"])}
+    return {}
+
+
+def _cutoff_evidence(controller):
+    recovery = getattr(controller, "last_safe_field_recovery", None)
+    if not isinstance(recovery, dict):
+        return []
+    return [item for item in recovery["observations"] if "physical_word" in item]
+
+
 @contextmanager
 def af_diagnostic_operation(controller, operation, *, store=None):
     """Journal before field I/O; always stop/zero/read back before release."""
@@ -85,9 +101,10 @@ def af_diagnostic_operation(controller, operation, *, store=None):
         finally:
             cleanup_error = ""
             try:
-                controller.recover_safe_field()
+                controller.recover_safe_field(**_setup_options(operation))
             except Exception as exc:
                 cleanup_error = str(exc) or type(exc).__name__
+            observations.extend(_cutoff_evidence(controller))
             record = _record(operation, error, cleanup_error, observations=observations)
             publish_diagnostic_record(store, record)
             store.finish(token, profile, record)
@@ -107,10 +124,11 @@ def recover_af_diagnostic(controller, *, store=None):
             pending = store.pending(profile)
         error = ""
         try:
-            controller.recover_safe_field()
+            controller.recover_safe_field(**_setup_options(pending["plan"] if pending else {}))
         except Exception as exc:
             error = str(exc) or type(exc).__name__
-        record = _record(pending["plan"] if pending else {"action": "verify_outputs_off"}, "", error, recovery=True)
+        record = _record(pending["plan"] if pending else {"action": "verify_outputs_off"}, "", error, recovery=True,
+                         observations=_cutoff_evidence(controller))
         publish_diagnostic_record(store, record)
         if pending:
             store.finish(pending["token"], profile, record)
@@ -147,8 +165,8 @@ def recover_af_diagnostic_by_boot(controller, *, store=None):
         saved_profile = pending["profile"]
         saved_board = saved_profile.get("adwin_board", {})
         if saved_board.get("station_bound") and profile["adwin_board"].get("station_bound"):
-            # Explicit reboot and verification only write zeros. Compare the
-            # physical binding and retain the original wiring in the record.
+            # Reboot recovery uses the board's current wiring for off. Retain
+            # the original binding and both physical and logical observations.
             wiring_fields = {"wiring", "wiring_error", "axial_relay_mask", "trans_relay_mask"}
             def binding(snapshot):
                 return dict(snapshot, adwin_board={key: value for key, value in snapshot["adwin_board"].items()
@@ -159,15 +177,19 @@ def recover_af_diagnostic_by_boot(controller, *, store=None):
             store.pending(profile)
         error, observations = "", []
         try:
-            controller.boot_board()
-            observations.append({"recovery_boot": controller.board.boot_file, "version": controller.test_version()})
+            options = _setup_options(pending["plan"]) if saved_profile == profile else {}
+            controller.boot_board(**options)
+            wiring = options.get("_setup_wiring") or controller.board.output_wiring
+            observations.append({"recovery_boot": controller.board.boot_file, "version": controller.test_version(),
+                                 **wiring.evidence(wiring.safe_off_word)})
         except Exception as exc:
             error = f"boot: {exc}"
         if not error:
             try:
-                controller.recover_safe_field()
+                controller.recover_safe_field(**options)
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
+            observations.extend(_cutoff_evidence(controller))
         operation = dict(pending["plan"], recovered_by="explicit_board_boot")
         record = _record(operation, "", error, recovery=True, observations=observations)
         publish_diagnostic_record(store, record)
@@ -198,12 +220,13 @@ class ManualAdwinDiagnostic:
             raise HardwareSafetyError("Manual diagnostic board settings changed; recover the original board before further output.")
         starting = self._manager is None
         if starting:
-            manager = af_diagnostic_operation(self.controller, {"action": "manual_output", "initial_request": snapshot}, store=self.store)
+            operation = {"action": "manual_output", "initial_request": snapshot}
+            manager = af_diagnostic_operation(self.controller, operation, store=self.store)
             observations = manager.__enter__()
             self._manager, self._observations = manager, observations
         try:
             if starting:
-                self.controller.recover_safe_field()
+                self.controller.recover_safe_field(**_setup_options(operation))
             result = action()
             self._observations.append({"request": snapshot, "result": result})
             return result

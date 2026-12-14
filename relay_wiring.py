@@ -14,7 +14,7 @@ from .paths import station_data_directory
 
 
 ROLE_LABELS = {
-    "af_common": "AF common (both coils)",
+    "af_common": "AF common",
     "axial": "Axial AF",
     "transverse": "Transverse AF",
     "irm": "IRM relay",
@@ -30,7 +30,8 @@ class RelayWiring:
     confirmed_by: str = ""
     confirmed_utc: str = ""
     source: str = "migration"
-    version: int = 1
+    version: int = 2
+    active_low: tuple[int, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.roles, (tuple, list)) or len(self.roles) != 6:
@@ -42,8 +43,18 @@ class RelayWiring:
             raise ValueError("Assign at least one bit to Axial AF and one to Transverse AF.")
         if self.axial_mask == self.transverse_mask or self.irm_mask & self.af_mask:
             raise ValueError("Axial and transverse must differ, and IRM must use separate bits.")
-        if type(self.version) is not int or self.version != 1:
+        if type(self.version) is not int or self.version not in (1, 2):
             raise ValueError("Relay wiring version is unsupported.")
+        if not isinstance(self.active_low, (tuple, list)):
+            raise ValueError("Active-low outputs must be a list of bit numbers.")
+        if self.version == 1 and self.active_low:
+            raise ValueError("Active-low outputs require relay wiring version 2.")
+        for bit in self.active_low:
+            if type(bit) is not int or not 0 <= bit < 6 or self.roles[bit] in {"unused", "unknown"}:
+                raise ValueError(f"Active-low bit {bit!r} must be an assigned relay output in 0..5.")
+        if len(set(self.active_low)) != len(self.active_low):
+            raise ValueError("Duplicate active-low bit.")
+        object.__setattr__(self, "active_low", tuple(sorted(self.active_low)))
         if any(not isinstance(value, str) for value in (self.confirmed_by, self.confirmed_utc, self.source)):
             raise ValueError("Relay wiring confirmation details must be text.")
         if self.confirmed_utc:
@@ -54,6 +65,35 @@ class RelayWiring:
                     raise ValueError
             except ValueError as exc:
                 raise ValueError("Relay wiring needs a valid UTC confirmation from the ADwin tester.") from exc
+
+    @property
+    def safe_off_word(self) -> int:
+        return sum(1 << bit for bit in self.active_low)
+
+    def physical_word(self, logical_mask: int) -> int:
+        """Convert a six-bit engagement mask to the complete ADwin output word."""
+        if type(logical_mask) is not int or not 0 <= logical_mask <= 63:
+            raise ValueError("Relay mask must be an integer in 0..63.")
+        return logical_mask ^ self.safe_off_word
+
+    def logical_mask(self, physical_word: int) -> int:
+        # XOR is its own inverse. Never truncate an invalid readback.
+        return self.physical_word(physical_word)
+
+    def evidence(self, physical_word: int) -> dict:
+        return dict(physical_word=physical_word, logical_mask=self.logical_mask(physical_word))
+
+    @property
+    def axial_word(self):
+        return self.physical_word(self.axial_mask)
+
+    @property
+    def transverse_word(self):
+        return self.physical_word(self.transverse_mask)
+
+    @property
+    def irm_word(self):
+        return self.physical_word(self.irm_mask)
 
     def coil_specific(self, role):
         return sum(1 << bit for bit, assigned in enumerate(self.roles) if assigned == role)
@@ -88,7 +128,11 @@ class RelayWiring:
             raise ValueError(f"Re-test the unknown relay outputs (bits {bits}) before confirming wiring.")
 
     def to_dict(self):
-        return dict(asdict(self), roles=list(self.roles))
+        # Preserve the exact identity of already-latched v1 station profiles.
+        result = dict(asdict(self), roles=list(self.roles), active_low=list(self.active_low))
+        if self.version == 1:
+            del result["active_low"]
+        return result
 
     @classmethod
     def from_masks(cls, axial=AXIAL_RELAY_MASK, transverse=TRANSVERSE_RELAY_MASK):
@@ -141,6 +185,8 @@ def load_relay_wiring(legacy=None):
     try:
         if not isinstance(payload, dict) or "roles" not in payload:
             raise ValueError("Station relay wiring is missing its six output roles.")
+        if payload.get("version") == 2 and "active_low" not in payload:
+            raise ValueError("Version 2 station wiring is missing the active_low bit list.")
         return RelayWiring(**payload)
     except TypeError as exc:
         raise ValueError("Station relay wiring must contain six roles and valid confirmation details.") from exc
@@ -158,7 +204,7 @@ def save_relay_wiring(wiring):
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                 prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
             temporary = stream.name
-            json.dump(wiring.to_dict(), stream, indent=2)
+            json.dump(replace(wiring, version=2).to_dict(), stream, indent=2)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())

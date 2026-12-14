@@ -77,7 +77,10 @@ def _relay_wiring_recovery_error(family, saved, profile, *, check_file=False):
 
     def roles(wiring):
         assigned = wiring.get("roles") if isinstance(wiring, dict) else None
-        return ", ".join(f"bit {bit}={role}" for bit, role in enumerate(assigned)) if assigned else "unavailable"
+        if not assigned:
+            return "unavailable"
+        return ", ".join(f"bit {bit}={role}" for bit, role in enumerate(assigned)) + (
+            f" (active-low bits {wiring.get('active_low', [])})")
 
     current_roles = f"unavailable (invalid file: {invalid})" if invalid else roles(current)
     if family == "af_diagnostic":
