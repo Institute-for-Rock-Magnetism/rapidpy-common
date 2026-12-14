@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import json
 import math
 from pathlib import Path
@@ -111,7 +111,7 @@ def load_layout(
     return record
 
 
-def load_tabbed_layout(path: Path, workspaces: dict) -> dict | None:
+def load_tabbed_layout(path: Path, workspaces: dict, *, upgrade: Callable[[dict], None] | None = None) -> dict | None:
     """Validate the entire set before restoring even one tab or the geometry."""
     data = _read_existing_json_dict(Path(path))
     record = data.get("layout") if data else None
@@ -124,6 +124,8 @@ def load_tabbed_layout(path: Path, workspaces: dict) -> dict | None:
     states = record.get("workspaces")
     if not isinstance(states, dict) or states.keys() != workspaces.keys():
         return None
+    if upgrade is not None:
+        upgrade(states)
     if not all(space.valid_state(states[key]) for key, space in workspaces.items()):
         return None
     return record
