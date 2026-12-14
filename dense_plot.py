@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-import pyqtgraph as pg
+from .plots import pg
 from PySide6 import QtCore, QtWidgets
 
 
