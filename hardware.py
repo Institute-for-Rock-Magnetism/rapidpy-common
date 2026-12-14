@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import logging
 import math
 import re
 import threading
@@ -52,6 +53,7 @@ class MoveResult:
     target: int
     final_position: int
     success: bool
+    reply: str = field(default="", compare=False)
 
 
 @dataclass(slots=True, frozen=True)
@@ -69,6 +71,33 @@ class MotorTelemetry:
 
 
 _HEX4_RE = re.compile(r"[0-9A-Fa-f]{4}")
+_LOG = logging.getLogger(__name__)
+HOME_MIN_TRAVEL = 20
+
+
+def motor_status_words(client, axis: MotorAxisConfig) -> tuple[str, int | None]:
+    """Keep partial evidence if either diagnostic read fails."""
+    try:
+        polling = f"0x{client.read_poll_status(axis):04X}"
+    except Exception as exc:
+        polling = f"unavailable ({exc})"
+    internal = None
+    try:
+        internal = client.read_internal_status(axis)
+        status = f"0x{internal:04X}"
+    except Exception as exc:
+        status = f"unavailable ({exc})"
+    return f"polling status {polling}; internal status {status}", internal
+
+
+def check_home_travel(client, axis: MotorAxisConfig, label: str, start: int, end: int, reply: str) -> None:
+    """Called only after an attempted search has stopped without its switch."""
+    if abs(end - start) < HOME_MIN_TRAVEL:
+        words, _ = motor_status_words(client, axis)
+        raise HardwareError(
+            f"{label} did not move (start {start}, end {end}). "
+            f"Motor replied {reply or '<unknown>'}; {words}."
+        )
 
 
 class MotorSerialClient:
@@ -198,13 +227,13 @@ class MotorSerialClient:
             raise HardwareError("Motor serial connection is not open.")
         raw = self._serial.read_until(b"\r")
         if not raw:
-            error = HardwareError("No response from motor controller.")
+            error = HardwareError(f"Motor controller sent no reply (raw {raw!r}).")
             self._emit_trace(
                 "ERROR", "", f"reply to {self._last_command!r} failed: {error}"
             )
             raise error
         if not raw.endswith(b"\r"):
-            error = HardwareError("Partial motor response without CR terminator.")
+            error = HardwareError(f"Partial motor response without CR terminator (raw {raw!r}).")
             self._emit_trace(
                 "ERROR",
                 raw.decode("ascii", errors="replace"),
@@ -222,7 +251,7 @@ class MotorSerialClient:
             )
             raise error from exc
         if not response:
-            error = HardwareError("Empty response from motor controller.")
+            error = HardwareError(f"Motor controller sent no reply content (raw {raw!r}).")
             self._emit_trace(
                 "ERROR", raw.decode("ascii", errors="replace"),
                 f"reply to {self._last_command!r} failed: {error}",
@@ -246,8 +275,27 @@ class MotorSerialClient:
     def _address(axis: MotorAxisConfig) -> str:
         return f"@{axis.address} "
 
+    def _motion_command(self, axis: MotorAxisConfig, body: str, *, check_reply: bool = True) -> str:
+        command = self._address(axis) + body
+        try:
+            reply = self.query_ascii(command)
+        except HardwareError as exc:
+            if not check_reply:
+                raise
+            raise HardwareError(f"{axis.name} command {command!r} failed: {exc}") from exc
+        # query_ascii also emits the exact TX/RX frames to the evidence hook.
+        _LOG.debug("%s command %r reply %r", axis.name, command, reply)
+        if check_reply:
+            if not reply or not reply.strip():
+                raise HardwareError(f"{axis.name} command {command!r}: no reply ({reply!r}).")
+            if reply.lstrip().startswith("!"):
+                raise HardwareError(f"{axis.name} command {command!r} NAK: {reply!r}")
+        return reply
+
     @staticmethod
     def _parse_status_word(response: str) -> int:
+        if response.lstrip().startswith("!"):
+            raise HardwareError(f"Motor status NAK: {response!r}")
         if len(response) >= 15:
             token = response[10:14]
             try:
@@ -287,6 +335,8 @@ class MotorSerialClient:
     @staticmethod
     def _parse_register_values(response: str, count: int) -> tuple[int, ...]:
         """Parse one or more signed 32-bit values returned by RRG (command 12)."""
+        if response.lstrip().startswith("!"):
+            raise HardwareError(f"Motor register NAK: {response!r}")
         groups = _HEX4_RE.findall(response)
         required = int(count) * 2
         if count < 1 or len(groups) < required:
@@ -364,10 +414,13 @@ class MotorSerialClient:
         return telemetry
 
     def poll_motor(self, axis: MotorAxisConfig) -> str:
-        return self.query_ascii(f"{self._address(axis)}0")
+        return self._motion_command(axis, "0")
+
+    def read_poll_status(self, axis: MotorAxisConfig) -> int:
+        return self._parse_status_word(self.poll_motor(axis))
 
     def clear_poll_status(self, axis: MotorAxisConfig) -> str:
-        return self.query_ascii(f"{self._address(axis)}1 65535")
+        return self._motion_command(axis, "1 65535")
 
     def read_position(self, axis: MotorAxisConfig) -> int:
         response = self.query_ascii(f"{self._address(axis)}12 1")
@@ -380,22 +433,24 @@ class MotorSerialClient:
         self._observe_twin("position", axis, pos)
         return pos
 
-    def check_internal_status(self, axis: MotorAxisConfig, bit: int) -> int:
+    def read_internal_status(self, axis: MotorAxisConfig) -> int:
         response = self.query_ascii(f"{self._address(axis)}20")
         try:
-            status_word = self._parse_status_word(response)
+            return self._parse_status_word(response)
         except Exception as exc:
             self._emit_trace("ERROR", response, f"motor status parse failed: {exc}")
             raise
-        return (status_word // (2 ** bit)) % 2
+
+    def check_internal_status(self, axis: MotorAxisConfig, bit: int) -> int:
+        return (self.read_internal_status(axis) >> bit) & 1
 
     def halt(self, axis: MotorAxisConfig) -> str:
-        reply = self.query_ascii(f"{self._address(axis)}2")
+        reply = self._motion_command(axis, "2", check_reply=False)
         self._observe_twin("halt_requested", axis)
         return reply
 
     def stop(self, axis: MotorAxisConfig) -> str:
-        reply = self.query_ascii(f"{self._address(axis)}3 0")
+        reply = self._motion_command(axis, "3 0", check_reply=False)
         self._observe_twin("stop_requested", axis)
         return reply
 
@@ -403,7 +458,7 @@ class MotorSerialClient:
         return self.query_ascii(f"{self._address(axis)}4")
 
     def zero_target_pos(self, axis: MotorAxisConfig) -> None:
-        self.query_ascii(f"{self._address(axis)}145")
+        self._motion_command(axis, "145", check_reply=False)
         position = self.read_position(axis)
         self._observe_twin("reference_reset", axis, position)
 
@@ -477,14 +532,14 @@ class MotorSerialClient:
         # halt must never overtake a checked but not yet transmitted move.
         with self._io_lock:
             self._check_motion_cancel()
-            self.query_ascii(
-                f"{self._address(axis)}{opcode} {target} {use_accel} {velocity} {stop_enable} {stop_condition}"
+            reply = self._motion_command(
+                axis, f"{opcode} {target} {use_accel} {velocity} {stop_enable} {stop_condition}"
             )
         self._observe_twin("request", axis, target, relative_mode, velocity, use_accel)
         if wait_for_stop:
             self.wait_for_motor_stop(axis)
         final_pos = self.read_position(axis)
-        return MoveResult(target=target, final_position=final_pos, success=True)
+        return MoveResult(target=target, final_position=final_pos, success=True, reply=reply)
 
     def _check_motion_cancel(self, axis=None):
         check = getattr(self, '_motion_cancel_check', None)
@@ -692,7 +747,7 @@ class MotorSerialClient:
         else:
             speed = int(0.25 * (self.config.lift_speed_normal + 3 * self.config.lift_speed_slow))
 
-        self.move_motor(
+        result = self.move_motor(
             updown_axis,
             target=-2 * int(self.config.meas_pos),
             velocity=int(speed),
@@ -702,7 +757,9 @@ class MotorSerialClient:
         )
 
         if self.check_internal_status(updown_axis, 4) != 1:
-            self.move_motor(
+            check_home_travel(self, updown_axis, "Lift", up_pos, result.final_position, result.reply)
+            up_pos = result.final_position
+            result = self.move_motor(
                 updown_axis,
                 target=-2 * int(self.config.meas_pos),
                 velocity=int(self.config.lift_speed_slow),
@@ -712,6 +769,7 @@ class MotorSerialClient:
             )
 
         if self.check_internal_status(updown_axis, 4) != 1:
+            check_home_travel(self, updown_axis, "Lift", up_pos, result.final_position, result.reply)
             raise HardwareError("Homed to top but did not hit switch (internal status bit 4).")
 
         final_pos = self.read_position(updown_axis)
