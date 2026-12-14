@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import uuid
 
@@ -20,6 +21,111 @@ from .relay_wiring import load_relay_wiring, relay_wiring_path
 
 class HardwareSafetyError(RuntimeError):
     pass
+
+
+def _windows_creation_time(pid):
+    """Return the exact creation FILETIME, or None for an exited process."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)  # QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER for a nonexistent PID
+            return None
+        raise ctypes.WinError(error)
+    try:
+        created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, created, exited, system, user):
+            raise ctypes.WinError(ctypes.get_last_error())
+        result = kernel.WaitForSingleObject(handle, 0)
+        if result == 0:  # A process object can outlive the process itself.
+            return None
+        if result != 258:  # WAIT_TIMEOUT
+            raise ctypes.WinError(ctypes.get_last_error())
+        return str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def process_creation_time(pid):
+    """Stable process birth identifier. An inaccessible process is not proof of exit."""
+    if os.name == "nt":
+        return _windows_creation_time(pid)
+    if sys.platform.startswith("linux"):
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+        except FileNotFoundError:
+            return None
+        # The parenthesized command can itself contain spaces and parentheses.
+        fields = stat.rsplit(b")", 1)[-1].split()
+        if len(fields) < 20:
+            raise OSError("Incomplete process status.")
+        if fields[0] in (b"Z", b"X"):
+            return None
+        return f"{boot}:{int(fields[19])}"  # field 22, ticks since boot
+    import subprocess
+    status = subprocess.run(["ps", "-p", str(pid), "-o", "stat=", "-o", "lstart="],
+                            capture_output=True, text=True, env=dict(os.environ, LC_ALL="C", TZ="UTC"))
+    if status.returncode == 1 and not status.stdout.strip() and not status.stderr:
+        return None
+    parts = status.stdout.split(maxsplit=1)
+    if status.returncode or len(parts) != 2:
+        raise OSError("Cannot query process creation time.")
+    return None if parts[0].startswith("Z") else parts[1].strip()
+
+
+def operation_owner(family, plan, profile):
+    from .startup_closeout import owner_of
+
+    pid = os.getpid()
+    try:
+        created = process_creation_time(pid)
+    except OSError as exc:
+        raise HardwareSafetyError(f"Cannot identify the hardware owner: {exc}") from exc
+    if not created:
+        raise HardwareSafetyError("Cannot identify the hardware owner.")
+    app = owner_of(dict(family=family, plan=plan, profile=profile)).app_id
+    return dict(pid=pid, created=created, app_id=app or "unknown")
+
+
+def owner_alive(state):
+    """Legacy records have no process identity. Fail closed on access errors."""
+    owner = state.get("owner") if state else None
+    if not owner:
+        return False
+    try:
+        return process_creation_time(owner["pid"]) == owner["created"]
+    except OSError:
+        return True
+
+
+def live_owner_message(state, *, include_current=False):
+    """Block other processes, even copies of the same app. Allow local cleanup."""
+    owner = state.get("owner") if state else None
+    if not owner or (not include_current and owner["pid"] == os.getpid()) or not owner_alive(state):
+        return ""
+    from .startup_closeout import APPS
+
+    name = APPS.get(owner["app_id"], ("another RAPID app",))[0]
+    outputs = "Hardware" if state["family"] in ("motion_diagnostic", "station_diagnostic") else "ADwin"
+    return f"{outputs} outputs are held by {name} (PID {owner['pid']}). Close it there or use it there."
+
+
+def require_recoverable(state):
+    message = live_owner_message(state)
+    if message:
+        raise HardwareSafetyError(message)
 
 
 def _canonical(value):
@@ -152,6 +258,10 @@ class HardwareSafetyStore:
                 else:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
+    def file_lease(self):
+        """Lock only, for non-hardware files that reuse the OS lock primitive."""
+        return self._locked(".operation.lock")
+
     @contextmanager
     def operation_lease(self):
         """OS-owned lifetime lease, automatically released after a crash.
@@ -160,7 +270,10 @@ class HardwareSafetyStore:
         while its owner is still treating/recovering the instrument. This is
         separate from the short transaction lock used by begin/finish.
         """
-        with self._locked(".operation.lock"):
+        with self.file_lease():
+            # Re-read after admission. A startup snapshot can be stale, and a
+            # live process can still own an unfinished record between leases.
+            require_recoverable(self.pending())
             yield
 
     def read(self):
@@ -182,6 +295,13 @@ class HardwareSafetyStore:
             if not isinstance(state["sample_id"], str) or not isinstance(state["run_id"], str):
                 raise ValueError("invalid specimen/run identity")
             datetime.fromisoformat(state["started_at"])
+            if "owner" in state:
+                owner = state["owner"]
+                if (not isinstance(owner, dict) or type(owner["pid"]) is not int
+                        or not 0 < owner["pid"] <= 0xffffffff
+                        or not isinstance(owner["created"], str) or not owner["created"]
+                        or not isinstance(owner["app_id"], str) or not owner["app_id"]):
+                    raise ValueError("invalid hardware owner identity")
             if state['family'] == 'queue':
                 from .queue_safety import validate_queue_state
                 validate_queue_state(state)
@@ -231,6 +351,7 @@ class HardwareSafetyStore:
                 raise HardwareSafetyError("An unfinished hardware treatment requires verified recovery.")
             token = uuid.uuid4().hex
             self._write(dict(schema=self.schema, status="pending", family=family, token=token,
+                             owner=operation_owner(family, plan, profile),
                              plan=plan, profile=profile, sample_id=sample_id, run_id=run_id,
                              started_at=datetime.now(timezone.utc).isoformat(), record=None))
             return token
@@ -241,6 +362,7 @@ class HardwareSafetyStore:
             state = self.read()
             if not state or state["status"] != "pending" or state["token"] != token:
                 raise HardwareSafetyError("Stale hardware safety operation token.")
+            require_recoverable(state)
             if state['family'] == 'queue':
                 raise HardwareSafetyError('Queue ownership must be completed through its coordinator after all participating outputs are verified.')
             if not reboot_recovery:
@@ -271,6 +393,7 @@ class HardwareSafetyStore:
             state = self.read()
             if not state or state['status'] != 'pending' or state['token'] != token or state['family'] != 'station_diagnostic':
                 raise HardwareSafetyError('Stale station diagnostic resource token.')
+            require_recoverable(state)
             resources = state['profile'].get('resources')
             if not isinstance(resources, dict):
                 raise HardwareSafetyError('Station diagnostic resource profile is invalid.')

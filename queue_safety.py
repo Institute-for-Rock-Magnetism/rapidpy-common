@@ -13,7 +13,7 @@ import threading
 import uuid
 
 from .af_relay_settings import RELAY_WIRING_CHANGED, has_legacy_relay_profile
-from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, _canonical
+from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, _canonical, operation_owner, require_recoverable
 from .vacuum_diagnostic_safety import vacuum_output_evidence
 
 STAGE_FAMILIES = frozenset({'pulse', 'rrm', 'af', 'arm', 'motion', 'acquisition', 'vacuum', 'field_outputs'})
@@ -278,6 +278,7 @@ class QueueSafetyStore(HardwareSafetyStore):
     def begin_queue(self, plan, profile, *, run_id=''):
         plan, profile = _snapshot(plan), _snapshot(profile)
         state = dict(schema=self.schema, status='pending', family='queue', token=uuid.uuid4().hex,
+            owner=operation_owner('queue', plan, profile),
             plan=plan, profile=profile, sample_id='', run_id=run_id,
             started_at=datetime.now(timezone.utc).isoformat(), record=None,
             stage=None, stage_count=0, history_head=None)
@@ -294,6 +295,7 @@ class QueueSafetyStore(HardwareSafetyStore):
         state = self.pending(profile)
         if not state or state['family'] != 'queue' or state['token'] != token:
             raise HardwareSafetyError('Stale queue ownership token.')
+        require_recoverable(state)
         return state
 
     def _record_cooler(self, token, wiring, phase, *, readback=None):

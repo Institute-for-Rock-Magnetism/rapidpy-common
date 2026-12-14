@@ -6,7 +6,28 @@ import threading
 
 from PySide6 import QtCore, QtWidgets
 
-from .startup_closeout import CloseoutResult, PendingStatus, SafeStateResult
+from .paths import station_data_directory
+from .startup_closeout import APPS, CloseoutResult, PendingStatus, SafeStateResult
+
+
+def lock_app_instance(app_id):
+    """Keep the returned QLockFile alive through the window's entire event loop."""
+    name = APPS[app_id][0]
+    try:
+        path = station_data_directory("station", "locks") / f"{app_id}.lock"
+        lock = QtCore.QLockFile(str(path))
+        # A long run never expires. Qt still checks for an exited process.
+        lock.setStaleLockTime(0)
+        if lock.tryLock(0):
+            return lock
+        if lock.error() == QtCore.QLockFile.LockError.LockFailedError:
+            QtWidgets.QMessageBox.information(None, name, f"{name} is already open. Use the existing window.")
+            return None
+        reason = str(lock.error())
+    except OSError as exc:
+        reason = str(exc)
+    QtWidgets.QMessageBox.critical(None, name, f"Cannot reserve {name} for this station. {reason}")
+    return None
 
 
 def exec_with_closeout(window, *, modal=False):

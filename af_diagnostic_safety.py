@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import uuid
 
-from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
+from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path, require_recoverable
 from .adwin_af import AdwinBoardConfig, AdwinRelayInterlockError
 from .relay_wiring import RelayWiring
 
@@ -132,6 +132,7 @@ def recover_af_diagnostic(controller, *, store=None):
     profile = station_profile(controller)
     with store.operation_lease():
         pending = store.pending()
+        require_recoverable(pending)
         if pending is not None and pending["family"] != "af_diagnostic":
             raise HardwareSafetyError("Recover the unfinished main-app treatment from the main app.")
         if pending is not None:
@@ -172,6 +173,7 @@ def recover_af_diagnostic_by_boot(controller, *, store=None):
     profile = station_profile(controller)
     with store.operation_lease():
         pending = store.pending()
+        require_recoverable(pending)
         if pending is not None and pending["family"] != "af_diagnostic":
             raise HardwareSafetyError("Recover the unfinished main-app treatment from the main app.")
         if pending is None:

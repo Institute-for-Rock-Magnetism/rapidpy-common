@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from threading import Lock
 
-from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
+from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path, live_owner_message
 
 
 APPS = {
@@ -156,6 +156,9 @@ def describe_pending(app_id: str, store=None) -> PendingStatus:
         return PendingStatus("none", _NO_PENDING, Owner(None), None)
 
     owner = owner_of(state)
+    message = live_owner_message(state)
+    if message:
+        return PendingStatus("live", message, owner, state)
     if owner.app_id is not None and owner.app_id == app_id:
         kind = "own"
         reason = "This app has an unfinished operation. Use Recover now."
@@ -224,7 +227,7 @@ class SafetyLifecycle:
         try:
             result = self._make_safe()
             # Another app's unfinished operation never keeps this window open.
-            unrelated = (result.kind == "foreign"
+            unrelated = (result.kind in {"foreign", "live"}
                          or (result.kind == "ambiguous" and self._app_id not in result.candidates))
             return CloseoutResult(result.ok or unrelated, False, result.message, result.can_recover)
         finally:
@@ -269,6 +272,9 @@ class SafetyLifecycle:
                 if self._is_holding():
                     raise HardwareSafetyError("This app still holds outputs. Use Recover now to release them.")
             except Exception as exc:
+                current = describe_pending(self._app_id, self._store)
+                if current.kind == "live":
+                    return SafeStateResult(False, current.kind, current.message)
                 return self._failed(exc, "own", can_recover=True)
             released = True
             status = describe_pending(self._app_id, self._store)
