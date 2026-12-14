@@ -5,6 +5,7 @@ TRAY_GRID_ROWS = 10
 TRAY_CENTER_DROP_HOLE = 46
 TRAY_ROW_OFFSET = 0.5
 TRAY_ROW_STEP = 0.88
+TRAY_CUP_PITCH_IN = 1.32
 
 
 def tray_logical_position(hole: int) -> tuple[float, float]:
