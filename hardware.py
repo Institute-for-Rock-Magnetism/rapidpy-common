@@ -589,10 +589,13 @@ class MotorSerialClient:
             time.sleep(0.05)
             pos = self.read_position(axis)
             self._notify_position(axis, pos)
-            if old1 == old0 == pos:
-                break
-            if abs(old1 - old0) < 5 and abs(old0 - pos) < 5:
-                break
+            if old1 == old0 == pos or (abs(old1 - old0) < 5 and abs(old0 - pos) < 5):
+                # VB6's rule, but VB6 polls far slower (each loop also reads the
+                # hole/height/angle). Confirm the drive reports zero velocity
+                # before calling it stopped, so a ramping move is not cut short.
+                (velocity,) = self.read_registers(axis, (7,))
+                if velocity == 0:
+                    break
             old1, old0 = old0, pos
             if time.monotonic() - start > timeout_s:
                 detail = f"Timed out waiting for motor {axis.name} to stop."
