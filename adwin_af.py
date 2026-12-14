@@ -200,6 +200,10 @@ class AdwinRampCancelled(AdwinError):
     """The AF ramp stopped cooperatively."""
 
 
+class AdwinDenseCaptureStopped(AdwinError):
+    """The running dense capture acknowledged a user stop. DAC cleanup is still required."""
+
+
 class _AfReadbackRecoveryError(AdwinError):
     """The verified stop and zero sequence failed after a guard trip."""
 
@@ -1295,6 +1299,7 @@ class AdwinAFController:
         timeout_s: float | None = None,
         should_stop: Callable[[], bool] | None = None,
         *, guard: AfReadbackGuard | AfCommissioningGuard | None = None,
+        relay_verified: Callable[[int], None] | None = None,
     ) -> AdwinDenseCaptureResult:
         """Run a dense, board-timed sine capture using the legacy ADwin process.
 
@@ -1326,6 +1331,8 @@ class AdwinAFController:
         self.clear_all_processes()
         self.load_process()
         relay_word = self.set_af_relays(coil, one_chan_on=True)
+        if relay_verified is not None:
+            relay_verified(relay_word)
 
         amplitude_v = float(request.amplitude_v)
         sine_freq_hz = float(request.sine_freq_hz)
@@ -1355,9 +1362,12 @@ class AdwinAFController:
         start = time.monotonic()
         while True:
             if should_stop is not None and should_stop():
-                self._dll.ADB_Stop(self.board.process_num, self._dev)
+                code = int(self._dll.ADB_Stop(self.board.process_num, self._dev))
+                self._raise_if_error("Stop_Process", raw_return=code)
+                if code != 0:
+                    raise AdwinError(f"Dense loopback process stop failed with code {code}.")
                 self.clear_all_processes()
-                raise AdwinError("Dense loopback capture stopped by user.")
+                raise AdwinDenseCaptureStopped("Dense loopback capture stopped by user.")
             if self.get_par(4) == 7:
                 break
             elapsed = time.monotonic() - start
