@@ -10,6 +10,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 LAYOUT_VERSION = 2
+TABBED_VERSION = 3
 
 _REQUIRED_SLOTS = frozenset(("left", "right"))
 _REQUIRED_SPLITS = frozenset(("columns", "left", "right"))
@@ -106,6 +107,24 @@ def load_layout(
         return None
     record = raw.get("layout")
     if not validate_layout_record(record, card_keys=card_keys, tab_specs=tab_specs):
+        return None
+    return record
+
+
+def load_tabbed_layout(path: Path, workspaces: dict) -> dict | None:
+    """Validate the entire set before restoring even one tab or the geometry."""
+    data = _read_existing_json_dict(Path(path))
+    record = data.get("layout") if data else None
+    if (not isinstance(record, dict) or type(record.get("version")) is not int
+            or record["version"] != TABBED_VERSION
+            or not _valid_geometry_rect(record.get("geometry"))
+            or type(record.get("maximized")) is not bool
+            or not isinstance(record.get("selected"), str) or record["selected"] not in workspaces):
+        return None
+    states = record.get("workspaces")
+    if not isinstance(states, dict) or states.keys() != workspaces.keys():
+        return None
+    if not all(space.valid_state(states[key]) for key, space in workspaces.items()):
         return None
     return record
 

@@ -15,6 +15,10 @@ class HardwareError(RuntimeError):
     """Raised when a serial command fails."""
 
 
+class _RegisterRefused(HardwareError):
+    """An explicit register NAK, as distinct from a transport failure."""
+
+
 @dataclass(slots=True)
 class MotorAxisConfig:
     name: str
@@ -338,7 +342,7 @@ class MotorSerialClient:
     def _parse_register_values(response: str, count: int) -> tuple[int, ...]:
         """Parse one or more signed 32-bit values returned by RRG (command 12)."""
         if response.lstrip().startswith("!"):
-            raise HardwareError(f"Motor register NAK: {response!r}")
+            raise _RegisterRefused(f"Motor register NAK: {response!r}")
         groups = _HEX4_RE.findall(response)
         required = int(count) * 2
         if count < 1 or len(groups) < required:
@@ -375,7 +379,7 @@ class MotorSerialClient:
             self._emit_trace("ERROR", response, f"motor register parse failed: {exc}")
             raise
 
-    def read_telemetry(self, axis: MotorAxisConfig) -> MotorTelemetry:
+    def read_telemetry(self, axis: MotorAxisConfig, *, background: bool = False) -> MotorTelemetry:
         """Read target, feedback, error, velocity, and torque efficiently.
 
         Registers 0, 1, 6, and 7 are batched in one RRG request. Register 9 is
@@ -394,14 +398,19 @@ class MotorSerialClient:
         else:
             try:
                 (torque_register,) = self.read_registers(axis, (9,))
-            except Exception:
+            except Exception as exc:
+                # A deferred background query or transient transport failure
+                # isn't evidence that the drive lacks this register.
+                if background and not isinstance(exc, _RegisterRefused):
+                    raise
                 if supports_torque is None:
                     self._axis_torque_capability[axis_id] = False
                 torque_reading = None
             else:
                 self._axis_torque_capability[axis_id] = True
                 torque_reading = self._signed_word(torque_register)
-        self._last_position[axis.motor_id] = actual
+        if not background:
+            self._last_position[axis.motor_id] = actual
         telemetry = MotorTelemetry(
             timestamp=time.monotonic(),
             axis_name=axis.name,
@@ -412,7 +421,8 @@ class MotorSerialClient:
             velocity_2=self._signed_word(velocity_register),
             actual_torque=torque_reading,
         )
-        self._observe_twin("telemetry", axis, telemetry)
+        if not background:
+            self._observe_twin("telemetry", axis, telemetry)
         return telemetry
 
     def poll_motor(self, axis: MotorAxisConfig) -> str:

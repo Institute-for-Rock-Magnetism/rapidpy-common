@@ -445,7 +445,7 @@ class DropOverlay(QtWidgets.QWidget):
 
 
 class CardWorkspace(QtWidgets.QWidget):
-    """Two-column slot workspace hosting 2 to 4 cards (1..2 cards per column)."""
+    """Two columns of cards. Larger workspaces may opt into a third row."""
 
     layoutChanged = QtCore.Signal()
 
@@ -454,13 +454,15 @@ class CardWorkspace(QtWidgets.QWidget):
         cards: Sequence[CardSpec],
         *,
         default_splits: dict[str, float] | None = None,
+        max_per_col: int = 2,
         collapsible_side: bool = True,
         side_rail_label: str = "Controls",
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        if not (2 <= len(cards) <= 4):
-            raise ValueError(f"CardWorkspace supports 2 to 4 cards, got {len(cards)}")
+        if max_per_col not in (2, 3) or not (2 <= len(cards) <= 2 * max_per_col):
+            raise ValueError(f"CardWorkspace supports 2 to {2 * max_per_col} cards, got {len(cards)}")
+        self.max_per_col = max_per_col
 
         self.specs: dict[str, CardSpec] = {}
         raw_slots: dict[str, list[tuple[int, str]]] = {"left": [], "right": []}
@@ -477,18 +479,20 @@ class CardWorkspace(QtWidgets.QWidget):
             side: [key for _, key in sorted(entries, key=lambda item: item[0])]
             for side, entries in raw_slots.items()
         }
-        if not all(1 <= len(column) <= 2 for column in self.default_slots.values()):
+        if not all(1 <= len(column) <= max_per_col for column in self.default_slots.values()):
             raise ValueError(
-                f"Default slots must have 1..2 cards per column, got {self.default_slots!r}"
+                f"Default slots must have 1..{max_per_col} cards per column, got {self.default_slots!r}"
             )
 
         self.default_splits: dict[str, float] = DEFAULT_SPLITS.copy()
+        if max_per_col == 3:
+            self.default_splits.update(left_lower=.5, right_lower=.5)
         if default_splits is not None:
             self.default_splits.update(default_splits)
         self.collapsible_side = bool(collapsible_side)
 
         self.cards: dict[str, GlassCard] = {spec.key: GlassCard(self, spec) for spec in cards}
-        self.dividers: dict[str, HairlineDivider] = {name: HairlineDivider(self, name) for name in DEFAULT_SPLITS}
+        self.dividers = {name: HairlineDivider(self, name) for name in self.default_splits}
         self.rail = SideRail(self, label=side_rail_label)
         self.expand = self.rail.expand
         self.overlay = DropOverlay(self)
@@ -516,7 +520,7 @@ class CardWorkspace(QtWidgets.QWidget):
         self.restore(self._default_state())
         self.layoutChanged.emit()
 
-    def _valid_state(self, state: object) -> bool:
+    def valid_state(self, state: object) -> bool:
         if not isinstance(state, dict):
             return False
         slots = state.get("slots")
@@ -525,12 +529,12 @@ class CardWorkspace(QtWidgets.QWidget):
         return (
             isinstance(slots, dict)
             and set(slots.keys()) == {"left", "right"}
-            and all(isinstance(column, list) and 1 <= len(column) <= 2 for column in slots.values())
+            and all(isinstance(column, list) and 1 <= len(column) <= self.max_per_col for column in slots.values())
             and all(isinstance(key, str) for column in slots.values() for key in column)
             and sorted(slots["left"] + slots["right"]) == sorted(self.specs)
             and isinstance(splits, dict)
-            and set(splits.keys()) == set(DEFAULT_SPLITS)
-            and all(type(value) in (float, int) and math.isfinite(value) and 0 < value < 1 for value in splits.values())
+            and splits.keys() == self.default_splits.keys()
+            and all(type(value) in (float, int) and 0 < value < 1 for value in splits.values())
             and isinstance(collapsed, dict)
             and set(collapsed.keys()) == set(self.specs)
             and all(type(value) is bool for value in collapsed.values())
@@ -538,7 +542,7 @@ class CardWorkspace(QtWidgets.QWidget):
         )
 
     def restore(self, state: dict) -> bool:
-        if not self._valid_state(state):
+        if not self.valid_state(state):
             return False
         for card in self.cards.values():
             if card.header.press is not None:
@@ -624,6 +628,14 @@ class CardWorkspace(QtWidgets.QWidget):
             handle = self.dividers[side]
             folded = [self.specs[k].collapse_target is None and self.collapsed[k] for k in keys]
             hidden = self.side_collapsed and side == "left"
+            if self.max_per_col == 3 and (hidden or len(keys) != 3):
+                self.dividers[side + "_lower"].hide()
+            if len(keys) == 3:
+                handle.setVisible(not hidden and not folded[0] and not all(folded[1:]))
+                self.dividers[side + "_lower"].setVisible(not hidden and not any(folded[1:]))
+                if not hidden:
+                    self._place_three(side, rect, keys, folded)
+                continue
             adjustable = len(keys) == 2 and not any(folded) and not hidden
             handle.setVisible(adjustable)
             if hidden:
@@ -647,6 +659,28 @@ class CardWorkspace(QtWidgets.QWidget):
                 self.cards[keys[1]].setGeometry(rect.x(), top + GAP, rect.width(), bottom)
         self.update()
 
+    def _place_three(self, side, rect, keys, folded):
+        # The lower divider splits the space remaining after the first card.
+        # A folded row takes just its header and leaves the others adjustable.
+        available = rect.height() - 2 * GAP - HEADER * sum(folded)
+        limits = [self.specs[k].min_height for k, closed in zip(keys, folded) if not closed]
+        if limits and sum(limits) + 32 > available:
+            limits = [max(HEADER, int(available * .85 / len(limits)))] * len(limits)
+        y = 0
+        for i, (key, closed) in enumerate(zip(keys, folded)):
+            height = HEADER
+            if not closed:
+                low = limits.pop(0)
+                height = available
+                if limits:
+                    name = side if i == 0 else side + "_lower"
+                    handle = self.dividers[name]
+                    height = handle.position(available, low, sum(limits), self.splits[name])
+                    handle.setGeometry(rect.x(), y + height, rect.width(), GAP)
+                available -= height
+            self.cards[key].setGeometry(rect.x(), y, rect.width(), height)
+            y += height + GAP
+
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:  # type: ignore[override]
         # Shadow the outlines only. A QGraphicsEffect would rasterize live plots.
         painter = QtGui.QPainter(self)
@@ -663,7 +697,7 @@ class CardWorkspace(QtWidgets.QWidget):
     def move_card(self, key: str, side: str, row: int, swap: bool = False) -> None:
         source = next(column for column in self.slots.values() if key in column)
         dest = self.slots[side]
-        if swap or (source is not dest and (len(dest) == 2 or len(source) == 1)):
+        if swap or (source is not dest and (len(dest) == self.max_per_col or len(source) == 1)):
             index = source.index(key)
             target_row = max(0, min(row, len(dest) - 1))
             source[index], dest[target_row] = dest[target_row], key
@@ -686,49 +720,33 @@ class CardWorkspace(QtWidgets.QWidget):
             if side == "left" and self.side_collapsed and not include_collapsed_left:
                 continue
             keys = self.slots[side]
-            if len(keys) == 1 and key not in keys and len(source) == 2:
-                other = self.specs[keys[0]].title
-                zones = [
-                    (0, False, f"Above {other}"),
-                    (0, True, f"Swap with {other}"),
-                    (1, False, f"Below {other}"),
-                ]
-            else:
-                zones = [(i, True, f"Swap with {self.specs[k].title}") for i, k in enumerate(keys)]
-            for row, swap, label in zones:
-                if swap and (keys[row] == key or not self.specs[keys[row]].draggable):
-                    continue
-                results.append(((side, row, swap), label))
+            insert = key not in keys and len(source) > 1 and len(keys) < self.max_per_col
+            for row, other in enumerate(keys):
+                spec = self.specs[other]
+                if insert:
+                    results.append(((side, row, False), f"Above {spec.title}"))
+                if other != key and spec.draggable:
+                    results.append(((side, row, True), f"Swap with {spec.title}"))
+            if insert:
+                results.append(((side, len(keys), False), f"Below {self.specs[keys[-1]].title}"))
         return results
 
     def begin_drag(self, key: str) -> None:
         overlay = self.overlay
         overlay.setGeometry(self.rect())
         overlay.targets.clear()
-        source = next(column for column in self.slots.values() if key in column)
+        targets = self.move_targets(key)
         for side, rect in self.columns.items():
-            if side == "left" and self.side_collapsed:
-                continue
-            keys = self.slots[side]
-            if len(keys) == 1 and key not in keys and len(source) == 2:
-                # Outer thirds insert above/below, middle exchanges the two cards.
-                other = self.specs[keys[0]].title
-                zones = [
-                    (0, False, f"Above {other}"),
-                    (0, True, f"Swap with {other}"),
-                    (1, False, f"Below {other}"),
-                ]
-            else:
-                zones = [(i, True, f"Swap with {self.specs[k].title}") for i, k in enumerate(keys)]
-            for i, (row, swap, label) in enumerate(zones):
-                if swap and (keys[row] == key or not self.specs[keys[row]].draggable):
-                    continue
-                if len(keys) == 2:
-                    target = self.cards[keys[row]].geometry()
-                else:
+            zones = [(move, label) for move, label in targets if move[0] == side]
+            inserting = any(not move[2] for move, _ in zones)
+            for i, (move, label) in enumerate(zones):
+                if inserting:
+                    # Alternate insertion and swap zones in a column with room.
                     target = QRect(rect)
                     target.setTop(i * rect.height() // len(zones))
                     target.setBottom((i + 1) * rect.height() // len(zones) - 1)
-                overlay.targets[side, row, swap] = target.adjusted(4, 4, -4, -4), label
+                else:
+                    target = self.cards[self.slots[side][move[1]]].geometry()
+                overlay.targets[move] = target.adjusted(4, 4, -4, -4), label
         overlay.show()
         overlay.raise_()
