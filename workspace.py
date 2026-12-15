@@ -500,6 +500,7 @@ class CardWorkspace(QtWidgets.QWidget):
         self.slots: dict[str, list[str]] = {}
         self.splits: dict[str, float] = {}
         self.collapsed: dict[str, bool] = {}
+        self._hidden_cards: set[str] = set()
         self.side_collapsed: bool = False
         self.columns: dict[str, QRect] = {"left": QRect(), "right": QRect()}
 
@@ -578,11 +579,22 @@ class CardWorkspace(QtWidgets.QWidget):
         self._sync_cards()
         self.layoutChanged.emit()
 
+    def set_card_visible(self, key: str, visible: bool) -> None:
+        """Omit a card from placement without losing its slot or saved geometry."""
+        if key not in self.cards:
+            raise KeyError(key)
+        if visible:
+            self._hidden_cards.discard(key)
+        else:
+            self._hidden_cards.add(key)
+        self._sync_cards()
+
     def _sync_cards(self) -> None:
         self.rail.setVisible(self.collapsible_side and self.side_collapsed)
         for key, card in self.cards.items():
             spec = self.specs[key]
-            card.setVisible(not (self.side_collapsed and key in self.slots["left"]))
+            card.setVisible(key not in self._hidden_cards
+                            and not (self.side_collapsed and key in self.slots["left"]))
             card.header.side.setVisible(self.collapsible_side and key == self.slots["left"][0])
             card.header.toggle.setVisible(spec.collapsible)
             collapsed = self.collapsed[key]
@@ -609,12 +621,18 @@ class CardWorkspace(QtWidgets.QWidget):
 
     def _place(self) -> None:
         width, height = self.width() - GAP, self.height()
+        visible = {side: [k for k in keys if k not in self._hidden_cards]
+                   for side, keys in self.slots.items()}
         split = self.dividers["columns"]
-        split.setVisible(not self.side_collapsed)
+        split.setVisible(not self.side_collapsed and all(visible.values()))
         self.rail.setGeometry(0, 0, RAIL, height)
         left = RAIL
-        if not self.side_collapsed:
-            limits = [max(self.specs[k].min_width for k in self.slots[side]) for side in ("left", "right")]
+        if not visible["left"]:
+            left = -GAP
+        elif not visible["right"]:
+            left = self.width()
+        elif not self.side_collapsed:
+            limits = [max(self.specs[k].min_width for k in visible[side]) for side in ("left", "right")]
             if sum(limits) + 48 > width:
                 limits = [round(width * 0.44)] * 2
             left = split.position(width, *limits, self.splits["columns"])
@@ -624,10 +642,10 @@ class CardWorkspace(QtWidgets.QWidget):
             "right": QRect(left + GAP, 0, width - left, height),
         }
         for side, rect in self.columns.items():
-            keys = self.slots[side]
+            keys = visible[side]
             handle = self.dividers[side]
             folded = [self.specs[k].collapse_target is None and self.collapsed[k] for k in keys]
-            hidden = self.side_collapsed and side == "left"
+            hidden = not keys or (self.side_collapsed and side == "left")
             if self.max_per_col == 3 and (hidden or len(keys) != 3):
                 self.dividers[side + "_lower"].hide()
             if len(keys) == 3:
@@ -720,15 +738,20 @@ class CardWorkspace(QtWidgets.QWidget):
             if side == "left" and self.side_collapsed and not include_collapsed_left:
                 continue
             keys = self.slots[side]
-            insert = key not in keys and len(source) > 1 and len(keys) < self.max_per_col
-            for row, other in enumerate(keys):
+            rows = [(i, k) for i, k in enumerate(keys) if k not in self._hidden_cards]
+            if not rows:
+                continue
+            insert = (key not in keys and len(set(source) - self._hidden_cards) > 1
+                      and len(keys) < self.max_per_col)
+            for row, other in rows:
                 spec = self.specs[other]
                 if insert:
                     results.append(((side, row, False), f"Above {spec.title}"))
                 if other != key and spec.draggable:
                     results.append(((side, row, True), f"Swap with {spec.title}"))
             if insert:
-                results.append(((side, len(keys), False), f"Below {self.specs[keys[-1]].title}"))
+                last, other = rows[-1]
+                results.append(((side, last + 1, False), f"Below {self.specs[other].title}"))
         return results
 
     def begin_drag(self, key: str) -> None:

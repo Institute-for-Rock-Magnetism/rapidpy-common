@@ -10,6 +10,40 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .tokens import TOKENS
 
 
+class ContentComboBox(QtWidgets.QComboBox):
+    """Size to the current choices, including lists repopulated after show."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSizeAdjustPolicy(self.SizeAdjustPolicy.AdjustToContents)
+        self.setMaxVisibleItems(max(12, self.maxVisibleItems()))
+        self.setStyleSheet("QComboBox { min-width: 0px; }")
+        model = self.model()
+        for signal in (model.rowsInserted, model.rowsRemoved, model.dataChanged, model.modelReset):
+            signal.connect(self._fit_width)
+
+    def _fit_width(self):
+        # A stylesheet minimum overrides minimumSizeHint in a crowded layout.
+        metrics = self.fontMetrics()
+        longest = max((metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())), default=0)
+        self.setMinimumWidth(longest + 46)  # glass padding, border and dropdown arrow
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_width()
+
+    def showPopup(self):
+        # Qt's popup height calculation can omit stylesheet padding.
+        view = self.view()
+        height = 0
+        if 0 < self.count() <= 12:
+            view.ensurePolished()
+            height = sum(view.sizeHintForRow(i) for i in range(self.count()))
+            height += 2 * view.frameWidth()
+        view.setMinimumHeight(height)
+        super().showPopup()
+
+
 class SegmentedControl(QtWidgets.QFrame):
     """Exclusive segmented button group with roving arrow-key navigation."""
 

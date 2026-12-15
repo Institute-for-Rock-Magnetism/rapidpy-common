@@ -10,7 +10,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 LAYOUT_VERSION = 2
-TABBED_VERSION = 3
+TABBED_VERSION = 4
 
 _REQUIRED_SLOTS = frozenset(("left", "right"))
 _REQUIRED_SPLITS = frozenset(("columns", "left", "right"))
