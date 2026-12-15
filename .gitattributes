@@ -1,0 +1,5 @@
+# Same line-ending rules as RAPID.
+* text=auto
+
+# Preserve the pinned updater bytes on every checkout.
+labupdate/* -text
