@@ -466,6 +466,25 @@ class MotorSerialClient:
         self._observe_twin("stop_requested", axis)
         return reply
 
+    def stop_immediately(self, axis: MotorAxisConfig) -> str:
+        """STP with a negative deceleration: an immediate stop that leaves the
+        driver enabled and holding, unlike HLT (command 2), which disables it."""
+        reply = self._motion_command(axis, "3 -1", check_reply=False)
+        self._observe_twin("stop_requested", axis)
+        return reply
+
+    def cancel_stop(self, axis: MotorAxisConfig) -> str:
+        """The stop a cancelled wait sends. Subclasses may keep the driver enabled."""
+        return self.halt(axis)
+
+    def enable_driver(self, axis: MotorAxisConfig) -> None:
+        """Re-enable a driver that HLT or a kill condition disabled. A disabled
+        SilverMax still ACKs moves but cannot turn. TTP (146) first sets the
+        target to the actual position so the servo holds instead of jumping,
+        then EMD (227) enables the driver (Command Reference, EMD and TTP)."""
+        self._motion_command(axis, "146")
+        self._motion_command(axis, "227")
+
     def reset(self, axis: MotorAxisConfig) -> str:
         return self.query_ascii(f"{self._address(axis)}4")
 
@@ -560,7 +579,7 @@ class MotorSerialClient:
         check = getattr(self, '_motion_cancel_check', None)
         if check is not None and check():
             if axis is not None:
-                self.halt(axis)
+                self.cancel_stop(axis)
             raise HardwareError('Motor motion cancelled or its operation deadline expired.')
 
     def set_position_observer(self, observer: "Callable[[MotorAxisConfig, float, int], None] | None") -> None:
