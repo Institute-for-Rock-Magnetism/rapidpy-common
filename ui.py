@@ -149,26 +149,26 @@ def _fit_window_to_screen(window: QtWidgets.QWidget) -> None:
     if _uses_native_window_state(window):
         return
 
+    # Sizes and minimums are client sizes. Leave room for the title bar and borders.
+    outer, client = window.frameGeometry(), window.geometry()
+    left, top = client.left() - outer.left(), client.top() - outer.top()
+    border_w, border_h = outer.width() - client.width(), outer.height() - client.height()
+    usable = QtCore.QRect(available.left() + left, available.top() + top,
+                          max(1, available.width() - border_w), max(1, available.height() - border_h))
+
     hint = window.minimumSizeHint()
     hint_size = (hint.width(), hint.height()) if hint.isValid() else (0, 0)
-    target_w, target_h = workspace_window_size(available, (window.width(), window.height()), hint_size)
+    target_w, target_h = workspace_window_size(usable, (window.width(), window.height()), hint_size)
 
     min_size = window.minimumSize()
     if min_size.isValid() and not min_size.isNull():
         window.setMinimumSize(min(min_size.width(), target_w), min(min_size.height(), target_h))
     window.setMaximumSize(available.width(), available.height())
 
-    frame = window.frameGeometry()
-    frame.setSize(QtCore.QSize(target_w, target_h))
-    if frame.width() > available.width() or frame.height() > available.height():
-        frame.moveCenter(available.center())
-    else:
-        new_x = max(available.left(), min(frame.left(), available.right() - frame.width() + 1))
-        new_y = max(available.top(), min(frame.top(), available.bottom() - frame.height() + 1))
-        frame.moveTopLeft(QtCore.QPoint(new_x, new_y))
-
-    window.setGeometry(frame)
-    window.resize(target_w, target_h)
+    # The target never exceeds the usable area, so both ranges are valid.
+    x = max(usable.left(), min(client.left(), usable.right() - target_w + 1))
+    y = max(usable.top(), min(client.top(), usable.bottom() - target_h + 1))
+    window.setGeometry(x, y, target_w, target_h)
 
 
 def _fit_window_with_widget_handler(window: QtWidgets.QWidget, screen: QtGui.QScreen | None = None) -> bool:

@@ -1129,10 +1129,14 @@ def fit_workspace_window(
     if screen is None:
         return window.width(), window.height()
     area = screen.availableGeometry()
-    width = max(1, min(int(preferred[0]), int(area.width() * fraction)))
-    height = max(1, min(int(preferred[1]), int(area.height() * fraction)))
+    # Client sizes: leave room for the title bar and borders.
+    outer, client = window.frameGeometry(), window.geometry()
+    room_w = max(1, area.width() - (outer.width() - client.width()))
+    room_h = max(1, area.height() - (outer.height() - client.height()))
+    width = max(1, min(int(preferred[0]), int(area.width() * fraction), room_w))
+    height = max(1, min(int(preferred[1]), int(area.height() * fraction), room_h))
     minimum = window.minimumSize()
-    window.setMinimumSize(min(minimum.width(), area.width()), min(minimum.height(), area.height()))
+    window.setMinimumSize(min(minimum.width(), room_w), min(minimum.height(), room_h))
     window.setMaximumSize(area.width(), area.height())
     if window.isMaximized() or window.isFullScreen():
         return area.width(), area.height()
