@@ -14,14 +14,14 @@ REPO = "duserzym/RAPID"
 PUBLIC_KEY = ""
 
 
-def update_config(*, vrm: bool = False) -> UpdateConfig:
-    return UpdateConfig(
-        "RapidPy VRM Logger" if vrm else "RAPID",
-        REPO,
-        PUBLIC_KEY,
-        settings_org="RAPID",
-        settings_app="RapidPy-vrm_logger" if vrm else "RapidPy-rapid_main",
-    )
+def update_config(*, vrm: bool = False, app: str | None = None, app_name: str | None = None,
+                  repo: str = REPO) -> UpdateConfig:
+    """`app`/`app_name` give a module its own update identity and `repo` its release feed."""
+    if app is None:
+        app = "vrm_logger" if vrm else "rapid_main"
+    if app_name is None:
+        app_name = "RapidPy VRM Logger" if vrm else "RAPID"
+    return UpdateConfig(app_name, repo, PUBLIC_KEY, settings_org="RAPID", settings_app=f"RapidPy-{app}")
 
 
 def _is_onefile() -> bool:
