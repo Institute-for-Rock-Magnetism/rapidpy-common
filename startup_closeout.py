@@ -142,6 +142,8 @@ def describe_pending(app_id: str, store=None) -> PendingStatus:
     store = _store_or_default(store)
     try:
         state = store.pending()
+        if state is None and isinstance(store, HardwareSafetyStore):
+            state = store.valve_pending()
     except HardwareSafetyError as exc:
         if _is_busy(exc):
             return PendingStatus("busy", _warning(_BUSY), Owner(None), None)

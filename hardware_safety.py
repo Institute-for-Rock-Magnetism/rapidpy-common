@@ -13,10 +13,17 @@ import os
 from pathlib import Path
 import sys
 import threading
+import time
 import uuid
 
 from .af_relay_settings import RELAY_WIRING_CHANGED, has_legacy_relay_profile
 from .relay_wiring import load_relay_wiring, relay_wiring_path
+
+
+#: XYZ Control only drives motors, so the USB-234 tester may switch the rod
+#: vacuum and cooling air beside it. Every other app needs the instrument alone.
+VALVE_SHARING_APP = "xyz_control"
+_BUSY_LATCH = "Another process is updating the hardware safety latch."
 
 
 class HardwareSafetyError(RuntimeError):
@@ -122,6 +129,12 @@ def live_owner_message(state, *, include_current=False):
     return f"{outputs} outputs are held by {name} (PID {owner['pid']}). Close it there or use it there."
 
 
+def sharing_motion(state):
+    """True for the record of a live XYZ Control motor command."""
+    return bool(state and state["family"] == "motion_diagnostic" and state.get("owner")
+                and state["owner"]["app_id"] == VALVE_SHARING_APP and owner_alive(state))
+
+
 def require_recoverable(state):
     message = live_owner_message(state)
     if message:
@@ -224,8 +237,14 @@ def _replace_snapshot(source, destination):
 class HardwareSafetyStore:
     schema = "rapidpy.hardware_safety.v1"
 
-    def __init__(self, path):
+    def __init__(self, path, *, shares_valves=False):
         self.path = Path(path)
+        self._shares_valves = shares_valves
+
+    @property
+    def valves(self):
+        """The separate journal and lease for the rod vacuum and cooling air test."""
+        return ValveSafetyStore(self)
 
     @contextmanager
     def _locked(self, suffix=".lock"):
@@ -248,7 +267,7 @@ class HardwareSafetyStore:
                     import fcntl
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as exc:
-                raise HardwareSafetyError("Another process is updating the hardware safety latch.") from exc
+                raise HardwareSafetyError(_BUSY_LATCH) from exc
             try:
                 yield
             finally:
@@ -262,6 +281,43 @@ class HardwareSafetyStore:
         """Lock only, for non-hardware files that reuse the OS lock primitive."""
         return self._locked(".operation.lock")
 
+    def lease_held(self):
+        """Report whether any process holds the operation lease.
+
+        On Windows this only reads the locked byte, so it cannot make the
+        owner's own lease attempt fail.
+        """
+        try:
+            with self.path.with_suffix(self.path.suffix + ".operation.lock").open("rb") as handle:
+                if os.name == "nt":
+                    handle.read(1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            return False
+        except (PermissionError, BlockingIOError):
+            return True
+        except OSError as exc:
+            raise HardwareSafetyError(f"Cannot access hardware safety transaction lock: {exc}") from exc
+        return False
+
+    def valve_pending(self):
+        """The unfinished valve test that blocks this app, or None."""
+        return None if self._shares_valves else self.valves.pending()
+
+    def _require_valves_free(self):
+        # A valve test takes its own lease before it checks this one, and this
+        # runs after taking this one. Two simultaneous starts cannot both pass.
+        if self._shares_valves:
+            return
+        state = self.valve_pending()
+        if state is not None:
+            raise HardwareSafetyError(live_owner_message(state, include_current=True) or (
+                "USB-234 Output Test has an unfinished operation. Open USB-234 Output Test and use Recover now."))
+        if self.valves.lease_held():
+            raise HardwareSafetyError(_BUSY_LATCH)
+
     @contextmanager
     def operation_lease(self):
         """OS-owned lifetime lease, automatically released after a crash.
@@ -274,6 +330,7 @@ class HardwareSafetyStore:
             # Re-read after admission. A startup snapshot can be stale, and a
             # live process can still own an unfinished record between leases.
             require_recoverable(self.pending())
+            self._require_valves_free()
             yield
 
     def read(self):
@@ -416,3 +473,43 @@ class HardwareSafetyStore:
                     raise HardwareSafetyError(RELAY_WIRING_CHANGED)
                 raise HardwareSafetyError("Station wiring/calibration changed; restore the latched station profile before recovery.")
         return state
+
+
+class ValveSafetyStore(HardwareSafetyStore):
+    """Journal for the USB-234 rod vacuum and cooling air lines.
+
+    Its lease can run beside XYZ Control. It is refused while any other app uses
+    the instrument, and it blocks every other app's operation lease.
+    """
+
+    def __init__(self, station):
+        super().__init__(station.path.with_name(f"{station.path.stem}.valves{station.path.suffix}"))
+        self.station = station
+
+    def valve_pending(self):
+        return None
+
+    @contextmanager
+    def operation_lease(self):
+        with self.file_lease():
+            require_recoverable(self.pending())
+            self._require_station_free()
+            yield
+
+    def _require_station_free(self):
+        # XYZ takes its lease just before it writes its record. Allow for that gap.
+        deadline = time.monotonic() + 1
+        while True:
+            state = self.station.pending()
+            if sharing_motion(state):
+                return
+            if state is not None:
+                from .startup_closeout import describe_pending
+
+                raise HardwareSafetyError(live_owner_message(state, include_current=True)
+                                          or describe_pending("", self.station).message)
+            if not self.station.lease_held():
+                return
+            if time.monotonic() >= deadline:
+                raise HardwareSafetyError(_BUSY_LATCH)
+            time.sleep(.02)
