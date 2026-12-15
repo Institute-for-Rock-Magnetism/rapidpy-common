@@ -9,7 +9,7 @@ from . import __version__
 from .labupdate import UpdateConfig
 from .labupdate.qt import CheckUpdatesButton, Updater
 
-REPO = "duserzym/RAPID"
+REPO = "Institute-for-Rock-Magnetism/RAPID"
 # Paste the minisign/Tauri public key here before the first signed release.
 PUBLIC_KEY = ""
 
@@ -122,9 +122,11 @@ class InstrumentUpdater(Updater):
         super()._result(event)
 
 
-def add_update_button(window, config, *, busy_reason, allow_install: bool = False) -> InstrumentUpdater:
+def add_update_button(window, config, *, busy_reason, allow_install: bool = False,
+                      version: str | None = None) -> InstrumentUpdater:
+    """`version` is the app's own release version; the suite version is the default."""
     updater = InstrumentUpdater(
-        config, __version__, window, busy_reason=busy_reason, allow_install=allow_install,
+        config, version or __version__, window, busy_reason=busy_reason, allow_install=allow_install,
     )
     status_bar = window.statusBar()
     status_bar.addPermanentWidget(CheckUpdatesButton(updater, parent=status_bar))
