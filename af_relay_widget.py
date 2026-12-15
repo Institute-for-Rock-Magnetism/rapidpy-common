@@ -5,6 +5,7 @@ from PySide6 import QtCore, QtWidgets
 from .af_relay_settings import relay_mask_bits
 from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, default_safety_path
 from .relay_wiring import ROLE_LABELS, RelayWiring, load_relay_wiring, relay_wiring_path, save_relay_wiring
+from .widgets import ContentComboBox
 
 
 def wiring_words(wiring):
@@ -24,13 +25,13 @@ class RelayRoleTable(QtWidgets.QTableWidget):
         self.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         for bit, role in enumerate(roles):
             self.setItem(bit, 0, QtWidgets.QTableWidgetItem(f"Bit {bit}"))
-            combo = QtWidgets.QComboBox()
+            combo = ContentComboBox()
             combo.setAccessibleName(f"Relay bit {bit} role")
             for key, label in ROLE_LABELS.items():
                 combo.addItem(label, key)
             combo.setCurrentIndex(combo.findData(role))
             self.setCellWidget(bit, 1, combo)
-            polarity = QtWidgets.QComboBox()
+            polarity = ContentComboBox()
             polarity.setAccessibleName(f"Relay bit {bit} polarity")
             polarity.addItem("Engaged when output is HIGH", False)
             polarity.addItem("Engaged when output is LOW", True)
@@ -58,6 +59,8 @@ class RelayWiringSummary(QtWidgets.QWidget):
 
     def __init__(self, parent=None, *, legacy=None):
         super().__init__(parent)
+        self.setObjectName("relayWiringSummary")
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
         self.legacy = legacy or {}
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
