@@ -6,6 +6,8 @@ readbacks and persist their transfer stage before commanding motion.
 from dataclasses import dataclass
 import math
 
+XY_REACH_STEPS = .1
+
 
 def _integer(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -147,15 +149,23 @@ class QueueStationGeometry:
                 return x, y
         raise ValueError('The requested XY slot has no accepted coordinate pair.')
 
+    def xy_reach(self):
+        """Counts within which X and Y count as at a hole: 10% of OneStep.
+
+        About 100 counts or 1.3 mm, as XYZ Control uses. Short moves settle about
+        40 counts off on the station. VB6 retries above 2% but never rejects a
+        landing (its check compares unset variables)."""
+        return abs(self.one_step) * XY_REACH_STEPS
+
     def slot_from_xy_counts(self, x, y):
         if not self.use_xy_table:
             raise ValueError('A chain station requires its chain position readback.')
         x, y = _integer(x, 'X readback'), _integer(y, 'Y readback')
         if any(not -(2**31) <= value < 2**31 for value in (x, y)):
             raise ValueError('XY readback exceeds signed 32-bit controller limits.')
-        tolerance = abs(self.one_step) * 0.02
+        reach = self.xy_reach()
         matches = [slot for slot, target_x, target_y in self.xy_positions
-                   if abs(x - target_x) <= tolerance and abs(y - target_y) <= tolerance]
+                   if abs(x - target_x) <= reach and abs(y - target_y) <= reach]
         if len(matches) != 1:
             raise ValueError('XY readback must identify exactly one calibrated slot.')
         return matches[0]

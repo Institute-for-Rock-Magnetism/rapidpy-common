@@ -473,6 +473,13 @@ class MotorSerialClient:
         self._observe_twin("stop_requested", axis)
         return reply
 
+    def stop_holding(self, axis: MotorAxisConfig) -> str:
+        """Stop at once and keep holding. HLT only if STP is not acknowledged."""
+        try:
+            return self.stop_immediately(axis)
+        except Exception:
+            return self.halt(axis)
+
     def cancel_stop(self, axis: MotorAxisConfig) -> str:
         """The stop a cancelled wait sends. Subclasses may keep the driver enabled."""
         return self.halt(axis)

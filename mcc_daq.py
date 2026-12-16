@@ -8,11 +8,55 @@ from ctypes.util import find_library
 import math
 import os
 import struct
+import threading
 import time
 
 
 class MccError(RuntimeError):
     pass
+
+
+BADBOARD = 1
+WRONGDIGCONFIG = 42
+BIP10VOLTS = 1
+DIGITALINFO, DICURVAL = 3, 7  # cbGetConfig: "Current value of outputs"
+AUXPORT = 1
+# The USB-230 series has one analog range, +/-10 V (UL User's Guide, USB-230 Series).
+# The VB6 INI still names the old PCI board's 0-10 V range for these channels.
+BIPOLAR_ONLY = ("USB-231", "USB-234")
+
+_registrations = {}
+_registration_lock = threading.Lock()
+
+
+def register_usb234(board: int, *, ul=None, interface=None) -> bool:
+    """Give the one connected USB-234 the configured board number.
+
+    InstaCal normally does this. Without an InstaCal entry the Universal Library
+    knows no board at all. The registration stays until the process ends, because
+    registering again can return driven outputs to input mode, which pulses them.
+    Returns False when no single unregistered USB-234 is available.
+    """
+    with _registration_lock:
+        if board in _registrations:
+            return False  # Already registered here, so a probe failure has another cause.
+        if ul is None:
+            try:
+                from mcculw import ul
+                from mcculw.enums import InterfaceType
+            except (ImportError, OSError):
+                return False
+            interface = InterfaceType.USB
+        try:
+            devices = [device for device in ul.get_daq_device_inventory(interface)
+                       if device.product_name == "USB-234"]
+            if len(devices) != 1 or ul.get_board_number(devices[0]) >= 0:
+                return False
+            ul.create_daq_device(board, devices[0])
+        except ul.ULError as exc:
+            raise MccError(f"Could not register the USB-234 as MCC board {board}: {exc}") from exc
+        _registrations[board] = devices[0].unique_id
+        return True
 
 
 class MccDaq:
@@ -22,7 +66,8 @@ class MccDaq:
         if not isinstance(board, int) or board < 0:
             raise ValueError("An explicit MCC board number is required.")
         self.board = board
-        if dll is None:
+        native = dll is None
+        if native:
             if os.name != "nt":
                 raise MccError("MCC Universal Library requires Windows.")
             name = "cbw64.dll" if struct.calcsize("P") == 8 else "cbw32.dll"
@@ -39,6 +84,7 @@ class MccDaq:
                 "cbDConfigBit": [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int],
                 "cbDBitOut": [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ushort],
                 "cbDBitIn": [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_ushort)],
+                "cbGetConfig": [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)],
             }
             for function, args in signatures.items():
                 getattr(dll, function).argtypes = args
@@ -46,7 +92,15 @@ class MccDaq:
         self.dll = dll
         self._configured_bits = set()
         self._scan_buffer = None
-        self.board_name = self.probe()
+        try:
+            self.board_name = self.probe()
+        except MccError:
+            if not native or not register_usb234(board):
+                raise
+            self.board_name = self.probe()
+
+    def _range(self, voltage_range: int) -> int:
+        return BIP10VOLTS if self.board_name.startswith(BIPOLAR_ONLY) else voltage_range
 
     @staticmethod
     def _checked(operation, result):
@@ -64,6 +118,7 @@ class MccDaq:
     def analog_output(self, channel: int, voltage: float, voltage_range: int):
         if channel < 0 or not math.isfinite(float(voltage)) or not 0 <= voltage <= 10:
             raise ValueError("MCC DAC channel and voltage must be configured within 0..10 V.")
+        voltage_range = self._range(voltage_range)
         raw = ctypes.c_ushort()
         self._checked("cbFromEngUnits", self.dll.cbFromEngUnits(self.board, voltage_range, float(voltage), ctypes.byref(raw)))
         self._checked("cbAOut", self.dll.cbAOut(self.board, channel, voltage_range, raw.value))
@@ -80,6 +135,7 @@ class MccDaq:
     def analog_input(self, channel: int, voltage_range: int):
         if channel < 0:
             raise ValueError("MCC ADC channel must be configured.")
+        voltage_range = self._range(voltage_range)
         raw = ctypes.c_ushort()
         voltage = ctypes.c_float()
         self._checked("cbAIn", self.dll.cbAIn(self.board, channel, voltage_range, ctypes.byref(raw)))
@@ -89,11 +145,22 @@ class MccDaq:
         return float(voltage.value)
 
     def digital_input(self, port: int, bit: int):
-        """Read an existing bit without configuring it or changing its direction."""
+        """Read an existing bit without configuring it or changing its direction.
+
+        Some boards refuse cbDBitIn on a bit set to output. For a bit this
+        controller drives, the driver's record of the current outputs is read
+        instead. It shows what the board was last told, not the pin voltage.
+        """
         if type(port) is not int or type(bit) is not int or port < 0 or bit < 0:
             raise ValueError('MCC digital port and bit must be explicit nonnegative integers.')
         value = ctypes.c_ushort()
-        self._checked('cbDBitIn', self.dll.cbDBitIn(self.board, port, bit, ctypes.byref(value)))
+        result = int(self.dll.cbDBitIn(self.board, port, bit, ctypes.byref(value)))
+        if result == WRONGDIGCONFIG and port == AUXPORT and (port, bit) in self._configured_bits:
+            outputs = ctypes.c_int()
+            self._checked('cbGetConfig', self.dll.cbGetConfig(
+                DIGITALINFO, self.board, 0, DICURVAL, ctypes.byref(outputs)))
+            return (outputs.value >> bit) & 1
+        self._checked('cbDBitIn', result)
         if value.value not in (0, 1):
             raise MccError('MCC bit readback is not binary.')
         return int(value.value)
@@ -144,6 +211,7 @@ class MccDaq:
                 or channel < 0 or voltage_range < 0 or not 1 <= samples <= 1_000_000 or rate_hz <= 0
                 or not math.isfinite(timeout_s) or timeout_s <= 0):
             raise ValueError("Configure the MCC input channel, range, finite scan length, rate, and timeout.")
+        voltage_range = self._range(voltage_range)
         if self._scan_buffer is not None:
             raise MccError("Recover the previous MCC background acquisition first.")
         if cancelled():

@@ -14,6 +14,7 @@ import uuid
 
 from .af_relay_settings import RELAY_WIRING_CHANGED, has_legacy_relay_profile
 from .hardware_safety import HardwareSafetyError, HardwareSafetyStore, _canonical, operation_owner, require_recoverable
+from .motor_diagnostic_safety import POSITION_JITTER
 from .vacuum_diagnostic_safety import vacuum_output_evidence
 
 STAGE_FAMILIES = frozenset({'pulse', 'rrm', 'af', 'arm', 'motion', 'acquisition', 'vacuum', 'field_outputs'})
@@ -255,7 +256,7 @@ def _validate_restart_shutdown(stage, profile):
             or fields['safe_state_confirmed'] is not True or fields['simulated'] is not False
             or fields['station_profile'] != bindings['field_outputs']
             or set(samples) != set(bindings['motion']['axes'])
-            or any(len(axis) != 2 or axis[0]['position_raw'] != axis[1]['position_raw']
+            or any(len(axis) != 2 or abs(axis[0]['position_raw'] - axis[1]['position_raw']) >= POSITION_JITTER
                    or any(type(item['position_raw']) is not int or type(item['velocity_register']) is not int
                           or item['velocity_register'] != 0 for item in axis) for axis in samples.values())
             or vacuum['schema'] != 'rapidpy.queue_vacuum_release.v1' or vacuum['operation'] != 'release'

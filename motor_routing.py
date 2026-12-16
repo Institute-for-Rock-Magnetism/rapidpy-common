@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from functools import wraps
 import inspect
+import math
 import uuid
 
 from .hardware import HardwareError, MotorAxisConfig, MotorSerialClient
@@ -53,9 +54,30 @@ class RoutedMotorSerialClient(MotorSerialClient):
                     self._connections[key] = client
                     client.connect(axis.port, baudrate, timeout)
                 self._connection_id = uuid.uuid4().hex
+                self._prepare_drivers()
             except Exception:
                 self.disconnect()
                 raise
+
+    def _prepare_drivers(self):
+        """Ready every driver as XYZ Control does on this station.
+
+        The lift first gets VB6's UpDownTorqueFactor limits (MotorCommConnect).
+        Like VB6, a refusal is only logged. Then each driver is told to hold where
+        it is and enabled, because a driver that HLT disabled still acknowledges
+        moves but never turns."""
+        for axis in self._axes_by_id.values():
+            if axis.motor_id == 3:
+                factor = math.floor(self.config.updown_torque_factor)
+                try:
+                    self.set_torques(axis, factor, factor, factor, factor, check_reply=False)
+                except HardwareError as exc:
+                    self._emit_trace("ERROR", "149", f"Lift torque limits were not set: {exc}")
+            self.enable_driver(axis)
+
+    def cancel_stop(self, axis):
+        """Stop at once with the driver still holding. HLT would release the lift."""
+        return self.stop_holding(axis)
 
     def connect_for_stop(self, owner, *, baudrate=57600, timeout=.35, original_handles=None):
         """Attempt each port independently. Retain a failed close for the same recovery."""
@@ -141,6 +163,8 @@ def _route_axis_method(method, axis_parameter):
 # conversion helpers and raw serial commands cannot choose a port implicitly.
 for _name, _method in inspect.getmembers(MotorSerialClient, inspect.isfunction):
     _params = list(inspect.signature(_method).parameters)
+    if _name in vars(RoutedMotorSerialClient):
+        continue
     if not _name.startswith("_") and len(_params) > 1 and _params[0] == "self" and (
         _params[1] == "axis" or _params[1].endswith("_axis")
     ):

@@ -28,8 +28,16 @@ class MotorDiagnosticRecord:
         return asdict(self)
 
 
+POSITION_JITTER = 5  # VB6 WaitForMotorStop: readings within 5 counts are stopped.
+SETTLE_S = 2.0
+
+
 def verify_stopped_in_place(motor, axis, *, sleep=time.sleep):
     """Stop without homing/zeroing; verify register 7 and stable register 1.
+
+    A holding servo can read a count or two apart, and a motor that has just hit a
+    switch needs a moment to stop. Read again for up to SETTLE_S until two readings
+    in a row show zero velocity and agree within VB6's 5 counts.
 
     Quicksilver register 7 contains two signed velocity words. A complete zero
     register proves both words zero; stationary position alone is insufficient.
@@ -45,18 +53,27 @@ def verify_stopped_in_place(motor, axis, *, sleep=time.sleep):
         except Exception as fallback:
             errors.append(f"Fallback halt acknowledgement: {fallback}")
     try:
-        first = motor.read_registers(axis, (1, 7))
-        sleep(.05)
-        second = motor.read_registers(axis, (1, 7))
-        for sample in (first, second):
-            if len(sample) != 2 or any(isinstance(v, bool) or not isinstance(v, int) or not -(2**31) <= v < 2**31 for v in sample):
-                raise HardwareSafetyError("Motor stop telemetry is incomplete or invalid.")
-            observations.append({"position_raw": sample[0], "velocity_register": sample[1]})
-        if first[1] != 0 or second[1] != 0 or first[0] != second[0]:
+        second = _stop_sample(motor, axis)
+        for _ in range(round(SETTLE_S / .05)):
+            first = second
+            sleep(.05)
+            second = _stop_sample(motor, axis)
+            if first[1] == second[1] == 0 and abs(first[0] - second[0]) < POSITION_JITTER:
+                break
+        observations.extend({"position_raw": position, "velocity_register": velocity}
+                            for position, velocity in (first, second))
+        if first[1] != 0 or second[1] != 0 or abs(first[0] - second[0]) >= POSITION_JITTER:
             raise HardwareSafetyError("Lift stop readback still shows motion.")
     except Exception as exc:
         errors.append(f"Stopped readback: {exc}")
     return observations, "; ".join(errors)
+
+
+def _stop_sample(motor, axis):
+    sample = motor.read_registers(axis, (1, 7))
+    if len(sample) != 2 or any(isinstance(v, bool) or not isinstance(v, int) or not -(2**31) <= v < 2**31 for v in sample):
+        raise HardwareSafetyError("Motor stop telemetry is incomplete or invalid.")
+    return sample
 
 
 def _finish(motor, axis, store, token, profile, operation, observations, error, *, recovery=False):
