@@ -183,6 +183,31 @@ def clear_layout(path: Path, *, legacy_keys: Sequence[str] = ()) -> bool:
     return _atomic_write_json(target, payload)
 
 
+def keep_frame_inside(window: QtWidgets.QWidget, area: QtCore.QRect) -> None:
+    """Keep the whole window, title bar included, inside *area*.
+
+    Qt's ``resize`` and ``setGeometry`` take the size and place of the inside
+    of a window. Only ``move`` includes the title bar.
+    """
+    frame = window.frameGeometry()
+    max_width = max(1, area.width() - (frame.width() - window.width()))
+    max_height = max(1, area.height() - (frame.height() - window.height()))
+    if window.minimumWidth() > max_width or window.minimumHeight() > max_height:
+        window.setMinimumSize(min(window.minimumWidth(), max_width), min(window.minimumHeight(), max_height))
+    window.resize(
+        min(window.width(), max_width),
+        min(window.height(), max_height),
+    )
+    frame = window.frameGeometry()
+    # The top and left edges win when a window can't shrink enough, so its buttons stay in reach.
+    target = QtCore.QPoint(
+        max(area.left(), min(frame.left(), area.right() - frame.width() + 1)),
+        max(area.top(), min(frame.top(), area.bottom() - frame.height() + 1)),
+    )
+    if target != frame.topLeft():
+        window.move(window.pos() + target - frame.topLeft())
+
+
 def clamp_window_to_screen(
     window: QtWidgets.QWidget,
     fallback_screen: QtGui.QScreen | None = None,
@@ -203,22 +228,7 @@ def clamp_window_to_screen(
     if screen is None or window.isMaximized() or window.isFullScreen():
         return
 
-    area = screen.availableGeometry()
-    max_width = max(1, area.width() - (frame.width() - window.width()))
-    max_height = max(1, area.height() - (frame.height() - window.height()))
-    if window.minimumWidth() > max_width or window.minimumHeight() > max_height:
-        window.setMinimumSize(min(window.minimumWidth(), max_width), min(window.minimumHeight(), max_height))
-    window.resize(
-        min(window.width(), max_width),
-        min(window.height(), max_height),
-    )
-    frame = window.frameGeometry()
-    target = QtCore.QPoint(
-        max(area.left(), min(frame.left(), area.right() - frame.width() + 1)),
-        max(area.top(), min(frame.top(), area.bottom() - frame.height() + 1)),
-    )
-    if target != frame.topLeft():
-        window.move(window.pos() + target - frame.topLeft())
+    keep_frame_inside(window, screen.availableGeometry())
 
 
 def restore_window_geometry(

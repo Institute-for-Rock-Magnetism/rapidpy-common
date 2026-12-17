@@ -8,7 +8,7 @@ from weakref import WeakSet, ref
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .layout_store import clamp_window_to_screen
+from .layout_store import clamp_window_to_screen, keep_frame_inside
 from .palette import GOLD, MAROON
 from .tokens import TOKENS
 
@@ -234,8 +234,12 @@ def _refit_top_level_windows(app: QtWidgets.QApplication,
             if not _fit_window_with_widget_handler(window):
                 if window.property("_rapidpy_layout_managed"):
                     clamp_window_to_screen(window)
-                else:
-                    _fit_window_to_screen(window)
+                    continue
+                _fit_window_to_screen(window)
+            # Whatever placed the window, its title bar must be within reach.
+            area = _screen_area_for_widget(window)
+            if area is not None and not _uses_native_window_state(window):
+                keep_frame_inside(window, area)
         except RuntimeError:
             # A window can be destroyed while Qt dispatches a topology change.
             continue

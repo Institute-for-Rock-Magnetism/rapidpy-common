@@ -26,7 +26,7 @@ from rapidpy_common.layout_store import (
     save_layout,
     validate_layout_record,
 )
-from rapidpy_common.ui import apply_window_bounds_guard
+from rapidpy_common.ui import _refit_top_level_windows, apply_window_bounds_guard
 
 
 def _sample_record() -> dict:
@@ -51,6 +51,21 @@ class LayoutStoreTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "config.json"
+
+    def test_the_title_bar_stays_on_the_screen_however_a_window_places_itself(self) -> None:
+        class Careless(QtWidgets.QWidget):
+            def _fit_to_screen(self, screen=None):
+                # The inside of the window at the top of the screen puts its title bar above it.
+                self.setGeometry(self.screen().availableGeometry())
+
+        window = Careless()
+        self.addCleanup(window.deleteLater)
+        window.show()
+        self.app.processEvents()
+        if window.frameGeometry() == window.geometry():
+            self.skipTest("This platform draws no window border.")
+        _refit_top_level_windows(self.app, include=lambda candidate: candidate is window)
+        self.assertTrue(window.screen().availableGeometry().contains(window.frameGeometry()), window.frameGeometry())
 
     def test_valid_record_and_round_trip_preserves_siblings(self) -> None:
         record = _sample_record()
