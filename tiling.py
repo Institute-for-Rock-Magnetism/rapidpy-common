@@ -255,7 +255,11 @@ class TileScrollArea(QtWidgets.QScrollArea):
         if self.horizontalScrollBarPolicy() != policy:
             self.setHorizontalScrollBarPolicy(policy)
         width = needed.width() if scroll_x else available
-        widget.resize(width, max(self.viewport().height(), needed.height()))
+        height = needed.height()
+        layout = widget.layout()
+        if layout is not None and layout.hasHeightForWidth():
+            height = max(height, layout.heightForWidth(width))  # wrapped rows need more than the minimum hint
+        widget.resize(width, max(self.viewport().height(), height))
 
 
 class TrafficLight(QtWidgets.QAbstractButton):
