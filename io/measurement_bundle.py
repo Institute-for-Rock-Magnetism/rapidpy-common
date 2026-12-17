@@ -73,7 +73,10 @@ class MeasurementBundleWriter:
         thermal_steps_through_current: tuple[str, ...] | None = None,
         external_thermal: ExternalThermalTreatment | None = None,
         continue_series: bool = False,
+        instrument: str = "",
     ) -> None:
+        self.instrument = instrument
+        self.series_restarted = ""
         self.output_dir = Path(output_dir).resolve()
         self.meta = deepcopy(meta)
         self.simulated = bool(simulated)
@@ -140,8 +143,15 @@ class MeasurementBundleWriter:
         return labels
 
     def _admit_series(self):
-        """Keep the specimen's earlier steps and add this run after them, as VB6 did."""
-        prior = read_published_series(self.publish_dir, self.meta, simulated=self.simulated)
+        """Keep the specimen's earlier steps and add this run after them, as VB6 did.
+
+        Earlier files that can't be continued are archived, and this run starts new ones.
+        """
+        try:
+            prior = read_published_series(self.publish_dir, self.meta, simulated=self.simulated)
+        except (OSError, ValueError) as exc:
+            self.series_restarted = self._provenance["series_restarted"] = str(exc)
+            return []
         if prior is None:
             return []
         if "external_thermal_measurements" in prior:
@@ -160,6 +170,10 @@ class MeasurementBundleWriter:
         return tuple(self._skipped_labels)
 
     @property
+    def continues_series(self) -> bool:
+        return bool(self._existing_labels)
+
+    @property
     def committed(self) -> bool:
         return self._committed
 
@@ -176,6 +190,7 @@ class MeasurementBundleWriter:
                     axis_sd_emu: tuple[float, float, float] | None = None,
                     sample_height_cm: float | None = None,
                     treatment_temp_k: float | None = None,
+                    holder_emu: tuple[float, float, float] | None = None,
                     retain_repeats: bool = False) -> bool:
         """Append one accepted step. Returns ``False`` when it was a duplicate."""
         self._require_open()
@@ -187,12 +202,14 @@ class MeasurementBundleWriter:
         if occurrence > 1 and not retain_repeats:
             self._skipped_labels.append(label)
             return False
-        append_step(self._staged.specimen_file, step)
+        append_step(self._staged.specimen_file, step, rmg_treatment, self.instrument)
         append_rmg_record(self._staged.rmg_file, step, susceptibility=susceptibility, meta=self.meta,
-                          treatment=rmg_treatment, axis_sd_emu=axis_sd_emu, sample_height_cm=sample_height_cm)
+                          treatment=rmg_treatment, axis_sd_emu=axis_sd_emu, sample_height_cm=sample_height_cm,
+                          holder_emu=None if self._appended_labels else holder_emu, instrument=self.instrument)
         measurement_name = f'{self.meta.name}-{label}-repeat-{occurrence}' if occurrence > 1 else None
         append_measurement(self._staged.magic_measurements_file, self.meta, step,
-                           treatment_temp_k=treatment_temp_k, measurement_name=measurement_name)
+                           treatment_temp_k=treatment_temp_k, measurement_name=measurement_name,
+                           treatment=rmg_treatment)
         self._appended_labels.append(label)
         return True
 

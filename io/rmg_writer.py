@@ -8,14 +8,11 @@ from pathlib import Path
 import re
 
 from rapidpy_common.data_model import MeasurementStep, RmgRecord, SpecimenMeta
+from rapidpy_common.io import vb6_format
 from rapidpy_common.treatment_labels import parse_field_treatment, parse_rrm_request
 
 
-# Keep the historical intensity value under VB6's original M (emu) heading.
-RMG_COLUMNS = ('', 'Level', 'Bias Field (G)', 'Spin Speed (rps)', 'Hold Time (s)',
-    'Mz (emu)', 'Std. Dev. Z', 'Mz/Vol', 'Moment Susceptibility (emu/Oe)',
-    'Mx (emu)', 'Std. Dev. X', 'My (emu)', 'Std. Dev. Y', 'Remarks', 'Core Dec',
-    'Core Inc', 'M (emu)', 'CSD', 'Sample Height (cm)', 'Date/Time')
+RMG_COLUMNS = vb6_format.RMG_COLUMNS
 _STEP_TYPES = {'AFMAX': 'AFmax', 'AFZ': 'AFz', 'RRMZ': 'RRMz'}
 _SIGNED_LEVEL = re.compile(r'[+-]?\d+(?:\.\d+)?')
 
@@ -94,34 +91,64 @@ def _row(record: RmgRecord) -> list:
         record.timestamp]
 
 
-def append_rmg_record(path: str | Path, step: MeasurementStep, susceptibility: float = 0.0, *,
-                      meta: SpecimenMeta | None = None, treatment: RmgTreatment | None = None,
-                      axis_sd_emu: tuple[float, float, float] | None = None,
-                      sample_height_cm: float | None = None) -> None:
-    """Append the scientific row. Earlier direct callers retain their label's units."""
-    path = Path(path)
+def treatment_fields_t(treatment: RmgTreatment) -> tuple[float | None, float | None]:
+    """The alternating and direct fields in tesla for MagIC. Levels are in gauss."""
+    family = treatment.step_type.upper()
+    level = treatment.level * 1e-4 if treatment.level is not None else None
+    bias = treatment.bias_field_g * 1e-4 if treatment.bias_field_g is not None else None
+    if family.startswith(('AF', 'UAF', 'ATAF')):
+        return level, None
+    if family.startswith(('ARM', 'RRM')):
+        return level, bias
+    if family.startswith('IRM'):
+        return None, level
+    return None, None
+
+
+def label_treatment(label: str) -> RmgTreatment:
+    """Earlier direct callers retain their label's units."""
+    match = _SIGNED_LEVEL.search(label)
+    prefix = label[:match.start()].strip() if match else label
+    return RmgTreatment(label, prefix, float(match.group()) if match else 0.)
+
+
+def rmg_rows(step: MeasurementStep, susceptibility: float = 0.0, *, meta: SpecimenMeta | None = None,
+             treatment: RmgTreatment | None = None, axis_sd_emu: tuple[float, float, float] | None = None,
+             sample_height_cm: float | None = None, holder_emu: tuple[float, float, float] | None = None,
+             instrument: str = "") -> str:
+    """The line VB6's Sample.WriteRockmagData adds after a measurement.
+
+    ``holder_emu`` starts a new run: VB6 first records the instrument, the time and the holder moment.
+    """
     if treatment is None:
-        match = _SIGNED_LEVEL.search(step.demag_label)
-        prefix = step.demag_label[:match.start()].strip() if match else step.demag_label
-        treatment = RmgTreatment(step.demag_label, prefix, float(match.group()) if match else 0.)
+        treatment = label_treatment(step.demag_label)
     if treatment.label != step.demag_label:
         raise ValueError('RMG treatment evidence belongs to another measurement step.')
     volume = meta.volume if meta is not None and meta.volume > 0 else 1.
     sd_x, sd_y, sd_z = axis_sd_emu or (None, None, None)
     intensity = step.intensity_emu_per_cm3 if step.intensity_emu_per_cm3 is not None else step.moment / volume
-    record = RmgRecord(treatment.step_type, treatment.level, susceptibility,
-        bias_field_g=treatment.bias_field_g, spin_speed_rps=treatment.spin_speed_rps, hold_time_s=treatment.hold_time_s,
-        moment_z_emu=step.sdz, sd_z_emu=sd_z, intensity_z_emu_per_cm3=step.sdz / volume,
-        moment_x_emu=step.sdx, sd_x_emu=sd_x, moment_y_emu=step.sdy, sd_y_emu=sd_y,
-        core_dec=step.crdec, core_inc=step.crinc, intensity_emu_per_cm3=intensity, csd=step.error_angle,
-        sample_height_cm=sample_height_cm, timestamp=step.timestamp.strftime('%Y-%m-%d %H:%M:%S'))
-    new_file = not path.is_file() or path.stat().st_size == 0
-    with path.open('a', encoding='latin-1', newline='') as handle:
-        writer = csv.writer(handle)
-        if new_file and meta is not None:
-            writer.writerow((meta.name, meta.comment, f'Vol: {volume:g}', ''))
-            writer.writerow(RMG_COLUMNS)
-        writer.writerow(_row(record))
+    lines = []
+    if holder_emu is not None:
+        name = (instrument or step.operator or '').replace(',', ' ')
+        started = step.timestamp.strftime('%Y-%m-%d %H:%M')
+        lines = [vb6_format.rmg_info_row(text, holder_emu, step.timestamp)
+                 for text in (f'Instrument: {name}', f'Time: {started}')]
+    lines.append(vb6_format.rmg_row(
+        treatment.step_type,
+        (treatment.level, treatment.bias_field_g, treatment.spin_speed_rps, treatment.hold_time_s,
+         step.sdz, sd_z, step.sdz / volume, susceptibility, step.sdx, sd_x, step.sdy, sd_y),
+        '', (step.crdec, step.crinc, intensity, step.error_angle, sample_height_cm), step.timestamp))
+    return ''.join(line + '\r\n' for line in lines)
+
+
+def append_rmg_record(path: str | Path, step: MeasurementStep, susceptibility: float = 0.0, *,
+                      meta: SpecimenMeta | None = None, **fields) -> None:
+    path = Path(path)
+    rows = rmg_rows(step, susceptibility, meta=meta, **fields)
+    if meta is not None and (not path.is_file() or path.stat().st_size == 0):
+        rows = vb6_format.rmg_header(meta.name, meta.comment, meta.volume if meta.volume > 0 else 1.) + rows
+    with path.open('a', encoding='latin-1', errors='replace', newline='') as handle:
+        handle.write(rows)
 
 
 def write_rmg_records(path: str | Path, records: list[RmgRecord]) -> None:

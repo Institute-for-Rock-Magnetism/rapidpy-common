@@ -80,6 +80,7 @@ class GeneralConfig:
     operator:     str  = ""
     operator_email: str = ""  # VB6 LoginEmail: receives this session's notices
     lab_name:     str  = "Paleomagnetism Laboratory"
+    instrument_name: str = ""  # VB6 MailFromName: the name in the sample and .rmg files
     nocomm:       bool = False
     auto_save:    bool = True
 

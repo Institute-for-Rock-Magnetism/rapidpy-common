@@ -29,6 +29,7 @@ from typing import Optional
 from rapidpy_common.data_model import MeasurementStep, SpecimenMeta
 from rapidpy_common.geometry import Angular3D, angular3d_to_cartesian3d
 from rapidpy_common.io.magic_method_codes import label_to_method_codes
+from rapidpy_common.io.rmg_writer import RmgTreatment, treatment_fields_t
 
 
 # ---------------------------------------------------------------------------
@@ -74,11 +75,16 @@ def _step_to_row(
     *,
     treatment_temp_k: float | None = None,
     measurement_name: str | None = None,
+    treatment: RmgTreatment | None = None,
 ) -> list[str]:
     """Convert one MeasurementStep to a list of column values."""
     meas_name = measurement_name or f"{meta.name}-{step.demag_label}"
     method_code = label_to_method_codes(step.demag_label)
     magn_moment = step.magn_moment_Am2()
+    ac_field, dc_field = step.treat_ac_field_T(), step.treat_dc_field_T()
+    if treatment is not None:
+        # RAPID's step labels are in mT, so take the fields from the treatment itself.
+        ac_field, dc_field = treatment_fields_t(treatment)
     # Use the same frame as dir_dec/dir_inc. Raw instrument components stay
     # in the measurement evidence and live analysis.
     vector = angular3d_to_cartesian3d(Angular3D(step.gdec, step.ginc, magn_moment))
@@ -90,8 +96,8 @@ def _step_to_row(
         meta.site,                            # site
         meta.location,                        # location
         method_code,                          # method_codes
-        _fmt(step.treat_ac_field_T()),        # treat_ac_field (T)
-        _fmt(step.treat_dc_field_T()),        # treat_dc_field (T)
+        _fmt(ac_field),                       # treat_ac_field (T)
+        _fmt(dc_field),                       # treat_dc_field (T)
         _fmt(step.treat_temp_K() if treatment_temp_k is None else treatment_temp_k),
         _fmt(magn_moment),                    # magn_moment (A·m²)
         _fmt(vector.x),                       # magn_x
@@ -145,6 +151,7 @@ def append_measurement(
     *,
     treatment_temp_k: float | None = None,
     measurement_name: str | None = None,
+    treatment: RmgTreatment | None = None,
 ) -> None:
     """
     Append a single measurement step to an existing MagIC measurements.txt.
@@ -163,7 +170,8 @@ def append_measurement(
     path.parent.mkdir(parents=True, exist_ok=True)
     write_header = not path.exists() or path.stat().st_size == 0
     columns = MAGIC_COLUMNS if write_header else _columns_for_append(path)
-    row = _step_to_row(step, meta, treatment_temp_k=treatment_temp_k, measurement_name=measurement_name)
+    row = _step_to_row(step, meta, treatment_temp_k=treatment_temp_k, measurement_name=measurement_name,
+                       treatment=treatment)
     values = dict(zip(MAGIC_COLUMNS, row))
     with path.open("a", encoding="utf-8", newline="\n") as fh:
         if write_header:

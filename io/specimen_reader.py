@@ -58,7 +58,8 @@ def _parse_header_line(line: str) -> dict:
 # Step-line parser (lines 3+ of specimen file)
 # ---------------------------------------------------------------------------
 
-_SPLIT_LABEL_PREFIXES = ("TT", "AF", "TH", "TEMP", "IRM", "ARM", "ZF", "IF", "PTRM", "IZ", "ZI")
+_SPLIT_LABEL_PREFIXES = ("TT", "AF", "TH", "TEMP", "IRM", "ARM", "ZF", "IF", "PTRM", "IZ", "ZI", "RRM", "RRMZ",
+                         "AFZ", "IRMX", "IRMZ")
 _STEP_VALUE_PATTERN = re.compile(r"^[+-]?\d+(?:\.\d+)?(?:_[+-]?\d+(?:\.\d+)?)?$")
 
 def _normalize_demag_tokens(parts: list[str]) -> tuple[str, int]:
@@ -67,8 +68,21 @@ def _normalize_demag_tokens(parts: list[str]) -> tuple[str, int]:
         return f"{parts[0]}{parts[1]}", 1
     return parts[0], 0
 
+_TIMESTAMP_PATTERN = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\s+(\S+))?\s*$")
+
+
 def _parse_step_line(line: str) -> Optional[MeasurementStep]:
     """Parse one space-delimited step record.  Returns None on failure."""
+    whole_label = ""
+    stamp = _TIMESTAMP_PATTERN.search(line)
+    if stamp is not None and stamp[2]:
+        # RAPID repeats a step label here when VB6's six columns can't hold it.
+        whole_label = stamp[2]
+        line = line[:stamp.start(2)]
+    if re.match(r"[^\d\s].{5} [\d ]{2}\d\.\d |[^\d\s].{5} -\d\d\.\d ", line):
+        # VB6's six label columns: "AF  20", or "AF    " for a step at zero.
+        whole_label = whole_label or "".join(line[:6].split())
+        line = "label" + line[6:]
     parts = line.split()
     if len(parts) < 12:
         return None
@@ -93,7 +107,7 @@ def _parse_step_line(line: str) -> Optional[MeasurementStep]:
         except ValueError:
             ts = datetime.now()
         return MeasurementStep(
-            demag_label=demag, gdec=gdec, ginc=ginc,
+            demag_label=whole_label or demag, gdec=gdec, ginc=ginc,
             sdec=sdec, sinc=sinc, moment=moment,
             error_angle=errangle, crdec=crdec, crinc=crinc,
             sdx=sdx, sdy=sdy, sdz=sdz,

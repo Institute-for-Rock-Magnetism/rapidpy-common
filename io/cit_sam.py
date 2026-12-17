@@ -80,10 +80,14 @@ def read_cit_sam(path: str | Path) -> tuple[CitSamHeader, list[CitSamEntry]]:
         line = raw.rstrip()
         if not line or line.lstrip().startswith("#!"):
             continue
+        level = _slice_float(line, 22, 30)
+        if len(line) > 22 and level is None and line[22:30].strip():
+            # VB6 takes the whole line as the name, so a name can pass CIT's 22 columns.
+            entries.append(CitSamEntry(specimen_name=line.strip()))
+            continue
         specimen = line[:22].strip()
         if not specimen:
             continue
-        level = _slice_float(line, 22, 30)
         site = line[30:32].strip() if len(line) >= 32 else ""
         entries.append(CitSamEntry(specimen_name=specimen, strat_level=level, site_id=site))
 
@@ -112,7 +116,13 @@ def write_cit_sam(
         fh.write((header.comment or "")[:255] + "\n")
         fh.write(locality_line + "\n")
         for item in entries:
-            specimen = (item.specimen_name or "")[:22].ljust(22)
+            name = item.specimen_name or ""
+            if len(name) > 22:
+                if item.strat_level is not None or item.site_id:
+                    raise ValueError(f"{name} is longer than 22 characters, so its line has no room for a level or site.")
+                fh.write(name + "\n")
+                continue
+            specimen = name.ljust(22)
             level = " " * 8 if item.strat_level is None else f"{item.strat_level:8.2f}"[:8]
             site = (item.site_id or "")[:2].ljust(2)
             fh.write(f"{specimen}{level}{site}".rstrip() + "\n")

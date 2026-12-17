@@ -100,6 +100,7 @@ class MeasurementStep:
     intensity_emu_per_cm3: Optional[float] = None
     axis_sd_raw: Optional[tuple[float, float, float]] = None
     core_orientation_available: Optional[bool] = None
+    ac_field_t: Optional[float] = None  # peak AF in tesla where the source states it; labels vary in units
 
     # -----------------------------------------------------------------------
     # Derived MagIC fields
@@ -111,6 +112,8 @@ class MeasurementStep:
 
     def treat_ac_field_T(self) -> Optional[float]:
         """AF peak field in Tesla (1 Oe = 1e-4 T).  None if not an AF step."""
+        if self.ac_field_t is not None:
+            return self.ac_field_t
         lbl = self.demag_label.upper()
         match = re.match(r'^(?:AF|AFZ|AFMAX)(\d+\.?\d*)$', lbl)
         if match:
