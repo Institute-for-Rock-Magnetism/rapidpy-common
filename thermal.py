@@ -25,6 +25,28 @@ from rapidpy_common.data_model import MeasurementBlock
 _THERMAL_LABEL_RE = re.compile(r"^(TT|TH|TEMP)\s*(\d+(?:\.\d+)?)$", re.IGNORECASE)
 
 
+def preheated_label(labels: Sequence[str]) -> str | None:
+    """Return the thermal step these labels start with, or ``None`` without one.
+
+    The sample is heated before it is loaded, so one run can hold only one
+    thermal step and it must come first.
+    """
+    thermal = [index for index, label in enumerate(labels) if _THERMAL_LABEL_RE.fullmatch(label.strip())]
+    if not thermal:
+        return None
+    if thermal != [0]:
+        raise ValueError(f"{labels[thermal[-1]]} can't follow another step. Heat the samples first, "
+                         "then load them and measure one temperature per run.")
+    return labels[0].strip()
+
+
+def temperature_c(label: str) -> float:
+    match = _THERMAL_LABEL_RE.fullmatch(label.strip())
+    if match is None:
+        raise ValueError(f"{label} is not a thermal step.")
+    return float(match.group(2))
+
+
 @dataclass(frozen=True)
 class ExternalThermalTreatment:
     """Operator attestation for a completed furnace step and cooled specimen."""
@@ -382,6 +404,7 @@ def thermal_integration_decision(*, timestamp_iso: str = "2026-10-02T00:00:00+00
         ],
         "current_software_behavior": {
             "planning": "SUPPORTED",
+            "queued_external_treatment_measurement": "LIVE_SQUID_WITH_OPERATOR_CONFIRMATION_PER_QUEUE_RUN",
             "manual_external_treatment": "OPERATOR_CONTROLLED",
             "external_treatment_measurement": "LIVE_SQUID_WITH_OPERATOR_ATTESTATION",
             "no_communication_execution": "SIMULATED_ONLY",

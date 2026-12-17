@@ -9,6 +9,7 @@ import shutil
 import uuid
 
 from rapidpy_common.hardware_safety import HardwareSafetyStore, _canonical, _replace_snapshot
+from rapidpy_common.paths import absolute_io_path
 from rapidpy_common.specimen_paths import contained_path
 
 
@@ -62,7 +63,9 @@ class BundlePublication:
     def _target(self, name):
         if name not in self.targets and not _SEAL.fullmatch(name):
             raise ValueError('Unexpected destination in the measurement publication journal.')
-        return contained_path(self.directory, name, output=True)
+        target = contained_path(self.directory, name, output=True)
+        # An acceptance seal lies deep enough to pass Windows' 260-character limit.
+        return absolute_io_path(target) if _SEAL.fullmatch(name) else target
 
     def _write_manifest(self, manifest):
         journal = self.journal

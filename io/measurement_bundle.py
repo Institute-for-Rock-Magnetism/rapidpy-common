@@ -72,6 +72,7 @@ class MeasurementBundleWriter:
         provenance: Mapping[str, Any] | None = None,
         thermal_steps_through_current: tuple[str, ...] | None = None,
         external_thermal: ExternalThermalTreatment | None = None,
+        continue_series: bool = False,
     ) -> None:
         self.output_dir = Path(output_dir).resolve()
         self.meta = deepcopy(meta)
@@ -92,12 +93,12 @@ class MeasurementBundleWriter:
         self._lease.__enter__()
         try:
             self._publication.recover()
-            self._prepare_staging(resume, provenance, thermal_steps_through_current, external_thermal)
+            self._prepare_staging(resume, provenance, thermal_steps_through_current, external_thermal, continue_series)
         except BaseException:
             self._release()
             raise
 
-    def _prepare_staging(self, resume, provenance, thermal_steps_through_current, external_thermal):
+    def _prepare_staging(self, resume, provenance, thermal_steps_through_current, external_thermal, continue_series):
         self._closed = False
         self._committed = False
         self._appended_labels: list[str] = []
@@ -106,11 +107,13 @@ class MeasurementBundleWriter:
         self._resume = bool(resume)
         if external_thermal is not None:
             self._existing_labels = self._admit_thermal_append(thermal_steps_through_current, external_thermal)
+        elif continue_series:
+            self._existing_labels = self._admit_series()
         elif resume:
             self._existing_labels = _read_step_ledger(self.publish_dir)
         _reset_directory(self.staging_dir)
         self._skipped_labels: list[str] = []
-        if resume or external_thermal is not None:
+        if resume or external_thermal is not None or continue_series:
             self._seed_from_published()
         self._header_written = bool(self._existing_labels)
         self._ensure_headers()
@@ -118,33 +121,12 @@ class MeasurementBundleWriter:
     def _admit_thermal_append(self, steps, treatment):
         if self.simulated or self._resume or not steps or steps[-1] != treatment.label:
             raise ValueError("External thermal append requires one reviewed live step.")
-        provenance = contained_path(self.publish_dir, "provenance.json", output=True)
-        ledger = contained_path(self.publish_dir, STEP_LEDGER_FILE, output=True)
-        index = contained_path(self.publish_dir, "artifact_index.json", output=True)
-        science = astuple(self.paths)
-        members = (*science, provenance, ledger, index)
-        if not any(path.exists() for path in members):
+        prior = read_published_series(self.publish_dir, self.meta, simulated=self.simulated)
+        if prior is None:
             if len(steps) != 1:
                 raise ValueError("Measure the earlier steps of the thermal plan first.")
             return []
-        if not all(path.is_file() for path in members):
-            raise ValueError("Existing specimen output has no complete RAPID bundle to append to.")
-        prior = json.loads(provenance.read_text(encoding="utf-8"))
-        recorded = json.loads(ledger.read_text(encoding="utf-8"))
-        manifest = json.loads(index.read_text(encoding="utf-8"))
-        identity = self._provenance_payload()
-        identity_fields = ("specimen", "sample", "site", "location", "comment", "volume_cm3", "core_plate_strike",
-                           "core_plate_dip", "bedding_strike", "bedding_dip", "fold_axis", "fold_plunge",
-                           "magnetic_declination_e", "core_orientation_available")
-        labels = recorded.get("labels")
-        if (prior.get("simulated") is not False or any(prior.get(key) != identity[key] for key in identity_fields)
-                or recorded.get("schema") != "rapidpy.measurement.step_ledger.v1"
-                or recorded.get("specimen") != self.meta.name or not isinstance(labels, list) or not labels
-                or labels != prior.get("labels") or any(not isinstance(label, str) for label in labels)):
-            raise ValueError("Existing bundle labels or specimen metadata do not match the reviewed specimen.")
-        entries = {entry.get("relative_path"): entry.get("sha256") for entry in manifest.get("artifacts", ())}
-        if any(entries.get(path.name) != _digest(path) for path in (*science, provenance)):
-            raise ValueError("Existing specimen bundle files differ from their accepted artifact hashes.")
+        labels = prior["labels"]
         if steps[-1] in labels:
             raise ValueError("This thermal step already has a published measurement.")
         if [label for label in labels if label in steps[:-1]] != list(steps[:-1]):
@@ -156,6 +138,15 @@ class MeasurementBundleWriter:
                 raise ValueError("The furnace completion time must follow the previous external SQUID measurement.")
         self._provenance["external_thermal_measurements"] = history
         return labels
+
+    def _admit_series(self):
+        """Keep the specimen's earlier steps and add this run after them, as VB6 did."""
+        prior = read_published_series(self.publish_dir, self.meta, simulated=self.simulated)
+        if prior is None:
+            return []
+        if "external_thermal_measurements" in prior:
+            self._provenance["external_thermal_measurements"] = prior["external_thermal_measurements"]
+        return list(prior["labels"])
 
     # -- properties --------------------------------------------------------
 
@@ -300,20 +291,7 @@ class MeasurementBundleWriter:
     def _provenance_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema": "rapidpy.measurement.provenance.v1",
-            "specimen": self.meta.name,
-            "sample": self.meta.sample,
-            "site": self.meta.site,
-            "location": self.meta.location,
-            "comment": self.meta.comment,
-            "volume_cm3": self.meta.volume,
-            "core_plate_strike": self.meta.core_plate_strike,
-            "core_plate_dip": self.meta.core_plate_dip,
-            "bedding_strike": self.meta.bedding_strike,
-            "bedding_dip": self.meta.bedding_dip,
-            "fold_axis": self.meta.fold_axis,
-            "fold_plunge": self.meta.fold_plunge,
-            "magnetic_declination_e": self.meta.magnetic_declination_e,
-            "core_orientation_available": self.meta.has_core_orientation,
+            **_specimen_identity(self.meta),
             "simulated": self.simulated,
             "labels": list(self._existing_labels) + list(self._appended_labels),
             "resumed_labels": list(self._existing_labels),
@@ -349,6 +327,56 @@ def _paths_for(directory: Path, name: str) -> MeasurementBundlePaths:
         magic_measurements_file=contained_path(directory, "measurements.txt", output=True),
         magic_specimens_file=contained_path(directory, "specimens.txt", output=True),
     )
+
+
+def _specimen_identity(meta: SpecimenMeta) -> dict[str, Any]:
+    return {
+        "specimen": meta.name,
+        "sample": meta.sample,
+        "site": meta.site,
+        "location": meta.location,
+        "comment": meta.comment,
+        "volume_cm3": meta.volume,
+        "core_plate_strike": meta.core_plate_strike,
+        "core_plate_dip": meta.core_plate_dip,
+        "bedding_strike": meta.bedding_strike,
+        "bedding_dip": meta.bedding_dip,
+        "fold_axis": meta.fold_axis,
+        "fold_plunge": meta.fold_plunge,
+        "magnetic_declination_e": meta.magnetic_declination_e,
+        "core_orientation_available": meta.has_core_orientation,
+    }
+
+
+def read_published_series(directory: str | Path, meta: SpecimenMeta, *, simulated: bool) -> dict[str, Any] | None:
+    """Return the provenance of a specimen's published steps if more can be added after them.
+
+    Returns ``None`` when nothing has been published, and raises ``ValueError``
+    when the files are incomplete, were edited, or describe another specimen.
+    """
+    directory = Path(directory)
+    provenance = contained_path(directory, "provenance.json", output=True)
+    ledger = contained_path(directory, STEP_LEDGER_FILE, output=True)
+    index = contained_path(directory, "artifact_index.json", output=True)
+    science = astuple(_paths_for(directory, meta.name))
+    if not any(path.exists() for path in (*science, provenance, ledger)):
+        return None  # an index alone belongs to a run that stopped before publishing
+    if not all(path.is_file() for path in (*science, provenance, ledger, index)):
+        raise ValueError("Existing specimen output has no complete RAPID bundle to append to.")
+    prior = json.loads(provenance.read_text(encoding="utf-8"))
+    recorded = json.loads(ledger.read_text(encoding="utf-8"))
+    manifest = json.loads(index.read_text(encoding="utf-8"))
+    labels = recorded.get("labels")
+    if (prior.get("simulated") is not simulated
+            or any(prior.get(key) != value for key, value in _specimen_identity(meta).items())
+            or recorded.get("schema") != "rapidpy.measurement.step_ledger.v1"
+            or recorded.get("specimen") != meta.name or not isinstance(labels, list) or not labels
+            or labels != prior.get("labels") or any(not isinstance(label, str) for label in labels)):
+        raise ValueError("Existing bundle labels or specimen metadata do not match the reviewed specimen.")
+    entries = {entry.get("relative_path"): entry.get("sha256") for entry in manifest.get("artifacts", ())}
+    if any(entries.get(path.name) != _digest(path) for path in (*science, provenance)):
+        raise ValueError("Existing specimen bundle files differ from their accepted artifact hashes.")
+    return prior
 
 
 def validate_measurement_output(directory: str | Path, name: str, *, simulated: bool = False,
