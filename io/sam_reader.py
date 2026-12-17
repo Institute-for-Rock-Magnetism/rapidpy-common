@@ -29,6 +29,23 @@ def locality_header_index(rows: list[str]) -> Optional[int]:
     return index if len(rows) > index and _looks_like_coordinate_header(rows[index]) else None
 
 
+def _specimen_name(folder: Path, line: str) -> str:
+    """The name on one line, without the stratigraphic level some CIT lists carry beside it.
+
+    VB6 takes the whole line as the name, so a file with that full name always wins.
+    """
+    if len(line.split()) == 1 or (folder / line).is_file():
+        return line
+    for name in (line[:22].strip(), line.split()[0]):
+        if (folder / name).is_file():
+            return name
+    try:
+        float(line[22:30])
+    except ValueError:
+        return line
+    return line[:22].strip()
+
+
 def read_sam(sam_path: str | Path) -> list[str]:
     """
     Parse a .sam index file and return the ordered list of specimen names.
@@ -48,8 +65,8 @@ def read_sam(sam_path: str | Path) -> list[str]:
 
     header = locality_header_index(entries)
     if header is not None:
-        return entries[header + 1:]
-    return entries
+        entries = entries[header + 1:]
+    return [_specimen_name(sam_path.parent, line) for line in entries]
 
 
 def specimen_path(sam_path: str | Path, specimen_name: str) -> Path:
