@@ -423,6 +423,7 @@ class MotionPositionsConfig:
     meas_pos:      int = 0    # motor steps
     sample_top:    int = 0    # motor steps
     sample_bottom: int = 0    # motor steps
+    sample_bottom_source: dict[str, Any] = field(default_factory=dict)
 
     @property
     def sample_height(self) -> int:
