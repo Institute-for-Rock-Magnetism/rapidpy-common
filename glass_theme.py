@@ -65,6 +65,8 @@ def set_semantic_status(
     style = widget.style()
     style.unpolish(widget)
     style.polish(widget)
+    if widget.wordWrap() and widget.parentWidget() and widget.parentWidget().objectName() == "dialogCard":
+        widget.setMinimumHeight(widget.sizeHint().height())
     widget.update()
 
 

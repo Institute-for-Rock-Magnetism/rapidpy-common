@@ -20,6 +20,7 @@ from rapidpy_common.widgets import (
     ConsolePanel,
     GlassBanner,
     KpiPill,
+    PathEdit,
     PlotReadoutRow,
     SegmentedControl,
     SideTabRail,
@@ -30,6 +31,21 @@ from rapidpy_common.widgets import (
 class SharedWidgetsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def test_long_path_wraps_between_edits_without_changing_the_value(self) -> None:
+        path = "C:/" + "calibration/" * 8 + "readings.csv"
+        edit = PathEdit(path)
+        self.addCleanup(edit.deleteLater)
+        edit.resize(180, 30)
+        edit.show()
+        edit.clearFocus()
+        self.app.processEvents()
+        self.assertGreater(edit.height(), edit.sizeHint().height())
+        self.assertFalse(edit.grab().isNull())
+        edit.setFocus()
+        self.assertEqual(edit.text(), path)
+        edit.setText("short.csv")
+        self.assertEqual(edit.minimumHeight(), edit.sizeHint().height())
 
     def test_segmented_control_selection_and_roving_keyboard(self) -> None:
         seg = SegmentedControl([("live", "Live"), ("history", "History"), ("diag", "Diag")], value="live")

@@ -10,6 +10,42 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .tokens import TOKENS
 
 
+class PathEdit(QtWidgets.QLineEdit):
+    """Show the whole path between edits. Keep normal single-line editing on focus."""
+
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.textChanged.connect(self._fit_path)
+
+    def _text_rect(self):
+        option = QtWidgets.QStyleOptionFrame()
+        self.initStyleOption(option)
+        rect = self.style().subElementRect(QtWidgets.QStyle.SE_LineEditContents, option, self)
+        return rect.adjusted(2, 0, -2, 0)
+
+    def _fit_path(self):
+        rect = self._text_rect()
+        metrics = self.fontMetrics()
+        lines = metrics.boundingRect(0, 0, max(1, rect.width()), 0,
+                                     QtCore.Qt.TextWrapAnywhere, self.displayText())
+        self.setMinimumHeight(self.sizeHint().height() + max(0, lines.height() - metrics.height()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_path()
+
+    def paintEvent(self, event):
+        rect = self._text_rect()
+        if self.hasFocus() or self.fontMetrics().horizontalAdvance(self.displayText()) <= rect.width():
+            return super().paintEvent(event)
+        option = QtWidgets.QStyleOptionFrame()
+        self.initStyleOption(option)
+        painter = QtWidgets.QStylePainter(self)
+        painter.drawPrimitive(QtWidgets.QStyle.PE_PanelLineEdit, option)
+        painter.setPen(self.palette().color(QtGui.QPalette.Text))
+        painter.drawText(rect, QtCore.Qt.AlignVCenter | QtCore.Qt.TextWrapAnywhere, self.displayText())
+
+
 class ContentComboBox(QtWidgets.QComboBox):
     """Size to the current choices, including lists repopulated after show."""
 
@@ -26,7 +62,12 @@ class ContentComboBox(QtWidgets.QComboBox):
         # A stylesheet minimum overrides minimumSizeHint in a crowded layout.
         metrics = self.fontMetrics()
         longest = max((metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())), default=0)
-        self.setMinimumWidth(longest + 46)  # glass padding, border and dropdown arrow
+        option = QtWidgets.QStyleOptionComboBox()
+        self.initStyleOption(option)
+        field = self.style().subControlRect(
+            QtWidgets.QStyle.CC_ComboBox, option, QtWidgets.QStyle.SC_ComboBoxEditField, self
+        )
+        self.setMinimumWidth(longest + max(46, self.width() - field.width() + 2))
 
     def showEvent(self, event):
         super().showEvent(event)

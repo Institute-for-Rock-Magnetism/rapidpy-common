@@ -13,6 +13,22 @@ from rapidpy_common.widgets import ContentComboBox
 
 
 class ContentComboTests(unittest.TestCase):
+    def test_closed_width_includes_the_styled_arrow_and_padding(self):
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        box = ContentComboBox()
+        self.addCleanup(box.deleteLater)
+        box.setStyleSheet("QComboBox { padding-right: 56px; }")
+        box.addItem("COM6 - Currently unavailable")
+        box.show()
+        app.processEvents()
+        box.resize(box.minimumWidth(), box.height())
+        option = QtWidgets.QStyleOptionComboBox()
+        box.initStyleOption(option)
+        field = box.style().subControlRect(
+            QtWidgets.QStyle.CC_ComboBox, option, QtWidgets.QStyle.SC_ComboBoxEditField, box
+        )
+        self.assertGreaterEqual(field.width(), box.fontMetrics().horizontalAdvance(box.currentText()))
+
     def test_refresh_shrinks_popup_and_updates_closed_width(self):
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         box = ContentComboBox()

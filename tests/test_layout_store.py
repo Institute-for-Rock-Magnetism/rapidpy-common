@@ -67,6 +67,20 @@ class LayoutStoreTests(unittest.TestCase):
         _refit_top_level_windows(self.app, include=lambda candidate: candidate is window)
         self.assertTrue(window.screen().availableGeometry().contains(window.frameGeometry()), window.frameGeometry())
 
+    def test_restored_minimum_reserves_the_action_row(self) -> None:
+        window = QtWidgets.QWidget()
+        self.addCleanup(window.deleteLater)
+        row = QtWidgets.QHBoxLayout(window)
+        for text in ("Connect", "Home all", "Stop all"):
+            row.addWidget(QtWidgets.QPushButton(text))
+        restore_window_geometry(window, None, preferred=(600, 400), min_size=(120, 100))
+        window.resize(window.minimumSize())
+        window.show()
+        self.app.processEvents()
+        for action in window.findChildren(QtWidgets.QPushButton):
+            self.assertGreaterEqual(action.width(), action.minimumSizeHint().width())
+            self.assertTrue(window.rect().contains(action.geometry()))
+
     def test_valid_record_and_round_trip_preserves_siblings(self) -> None:
         record = _sample_record()
         self.assertTrue(validate_layout_record(record, card_keys=self.CARD_KEYS, tab_specs=self.TAB_SPECS))

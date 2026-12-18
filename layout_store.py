@@ -244,6 +244,9 @@ def restore_window_geometry(
     window bounds guard clamps instead of overriding restored geometry.
     """
     window.setProperty("_rapidpy_layout_managed", True)
+    # An explicit minimum overrides the layout hint, including pinned safety actions.
+    window.ensurePolished()
+    min_size = (max(min_size[0], window.minimumSizeHint().width()), min_size[1])
     screen = window.screen() or QtGui.QGuiApplication.primaryScreen()
     if screen is not None:
         area = screen.availableGeometry()
