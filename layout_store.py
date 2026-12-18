@@ -183,6 +183,19 @@ def clear_layout(path: Path, *, legacy_keys: Sequence[str] = ()) -> bool:
     return _atomic_write_json(target, payload)
 
 
+NO_MAXIMUM = 16777215  # Qt's QWIDGETSIZE_MAX
+
+
+def allow_maximize(window: QtWidgets.QWidget) -> None:
+    """Give *window* no maximum size, so it can be maximized.
+
+    On Windows, a window that has any maximum size when it opens, even the
+    whole work area, loses its Maximize button and title-bar double-click.
+    Keep windows compact with ``resize`` instead.
+    """
+    window.setMaximumSize(NO_MAXIMUM, NO_MAXIMUM)
+
+
 def keep_frame_inside(window: QtWidgets.QWidget, area: QtCore.QRect) -> None:
     """Keep the whole window, title bar included, inside *area*.
 

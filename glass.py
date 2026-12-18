@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .tokens import RapidTokens, TOKENS
+from .layout_store import allow_maximize
 from .ui import apply_liquid_glass_theme
 
 
@@ -1137,7 +1138,7 @@ def fit_workspace_window(
     height = max(1, min(int(preferred[1]), int(area.height() * fraction), room_h))
     minimum = window.minimumSize()
     window.setMinimumSize(min(minimum.width(), room_w), min(minimum.height(), room_h))
-    window.setMaximumSize(area.width(), area.height())
+    allow_maximize(window)
     if window.isMaximized() or window.isFullScreen():
         return area.width(), area.height()
     window.resize(width, height)

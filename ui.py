@@ -8,7 +8,7 @@ from weakref import WeakSet, ref
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .layout_store import clamp_window_to_screen, keep_frame_inside
+from .layout_store import allow_maximize, clamp_window_to_screen, keep_frame_inside
 from .palette import GOLD, MAROON
 from .tokens import TOKENS
 
@@ -163,7 +163,7 @@ def _fit_window_to_screen(window: QtWidgets.QWidget) -> None:
     min_size = window.minimumSize()
     if min_size.isValid() and not min_size.isNull():
         window.setMinimumSize(min(min_size.width(), target_w), min(min_size.height(), target_h))
-    window.setMaximumSize(available.width(), available.height())
+    allow_maximize(window)
 
     # The target never exceeds the usable area, so both ranges are valid.
     x = max(usable.left(), min(client.left(), usable.right() - target_w + 1))
