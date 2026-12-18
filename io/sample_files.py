@@ -106,7 +106,10 @@ class SampleFiles:
             for file, header, rows in files])
         pending = absolute_io_path(self._pending)
         pending.mkdir(parents=True, exist_ok=True)
-        target = pending / f'{time.time_ns():020d}-{uuid.uuid4().hex[:8]}.json'
+        # Waiting records are added in name order. Windows' clock can repeat, so never reuse a stamp.
+        stamps = [int(path.name[:20]) for path in pending.glob('*.json') if path.name[:20].isdigit()]
+        stamp = max([time.time_ns(), *(value + 1 for value in stamps)])
+        target = pending / f'{stamp:020d}-{uuid.uuid4().hex[:8]}.json'
         part = target.with_suffix('.part')
         with part.open('x', encoding='utf-8') as stream:
             json.dump(record, stream)

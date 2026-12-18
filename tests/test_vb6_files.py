@@ -143,7 +143,9 @@ class SampleFilesTests(unittest.TestCase):
                 raise PermissionError(13, 'in use')
             return real_open(path, mode, *args, **kwargs)
 
-        with patch.object(Path, 'open', busy), patch.object(sample_files, '_BUSY_SECONDS', 0):
+        # Both results waiting in one tick of the clock must still be added in order.
+        with (patch.object(Path, 'open', busy), patch.object(sample_files, '_BUSY_SECONDS', 0),
+              patch.object(sample_files.time, 'time_ns', return_value=1)):
             self.assertIn("isn't in", self.add())
             self.assertIn("isn't in", self.add('AF20'))
             with self.assertRaisesRegex(ValueError, 'Close any program'):
