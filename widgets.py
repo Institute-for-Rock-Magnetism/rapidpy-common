@@ -68,6 +68,8 @@ class ContentComboBox(QtWidgets.QComboBox):
             QtWidgets.QStyle.CC_ComboBox, option, QtWidgets.QStyle.SC_ComboBoxEditField, self
         )
         self.setMinimumWidth(longest + max(46, self.width() - field.width() + 2))
+        # The open list shows every choice in full, even where the box itself is narrow.
+        self.view().setMinimumWidth(longest + 2 * self.view().frameWidth() + 32)
 
     def showEvent(self, event):
         super().showEvent(event)
