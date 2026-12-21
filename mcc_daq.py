@@ -25,8 +25,45 @@ AUXPORT = 1
 # The VB6 INI still names the old PCI board's 0-10 V range for these channels.
 BIPOLAR_ONLY = ("USB-231", "USB-234")
 
+# USB-234 wiring: channel number, screw-terminal pin, and VB6 role.
+USB234_DIGITAL_OUTPUTS = (
+    (0, 17, "ARM coil relay (ARMSet)"),
+    (1, 18, "IRM fire trigger (IRMFire)"),
+    (2, 19, "Degausser cooling air (DegausserToggle)"),
+    (3, 20, "IRM trim control (IRMTrim)"),
+    (4, 21, "Unassigned in VB6"),
+    (5, 22, "Vacuum pump (MotorToggle)"),
+    (6, 23, "Rod vacuum valve (VacuumToggleA)"),
+    (7, 24, "VacuumToggleB (declared, unused)"),
+)
+USB234_ANALOG_OUTPUTS = (
+    (0, 14, "ARM DC bias setpoint (ARMVoltageOut)"),
+    (1, 15, "IRM charge setpoint (IRMVoltageOut)"),
+)
+
 _registrations = {}
 _registration_lock = threading.Lock()
+
+
+def list_usb234(*, ul=None, interface=None) -> list[tuple[str, int]]:
+    """Return (serial number, InstaCal board number or -1) of each connected USB-234.
+
+    This only reads the USB device list. It never registers a board, because that
+    can return outputs another app is driving to input mode.
+    """
+    if ul is None:
+        try:
+            from mcculw import ul
+            from mcculw.enums import InterfaceType
+        except (ImportError, OSError) as exc:
+            raise MccError("The MCC driver is not installed. Install MCC InstaCal.") from exc
+        interface = InterfaceType.USB
+    try:
+        return [(str(device.unique_id), int(ul.get_board_number(device)))
+                for device in ul.get_daq_device_inventory(interface)
+                if device.product_name == "USB-234"]
+    except ul.ULError as exc:
+        raise MccError(f"Could not list MCC boards: {exc}") from exc
 
 
 def register_usb234(board: int, *, ul=None, interface=None) -> bool:
