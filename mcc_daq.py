@@ -41,6 +41,18 @@ USB234_ANALOG_OUTPUTS = (
     (1, 15, "IRM charge setpoint (IRMVoltageOut)"),
 )
 
+def slept_seconds() -> float:
+    """How long this PC has slept since it started. A USB board loses its setup during sleep."""
+    if os.name != "nt":
+        return 0.
+    kernel = ctypes.windll.kernel32
+    kernel.GetTickCount64.restype = ctypes.c_ulonglong
+    awake = ctypes.c_ulonglong()  # 100 ns units, excluding sleep
+    if not kernel.QueryUnbiasedInterruptTime(ctypes.byref(awake)):
+        return 0.
+    return kernel.GetTickCount64() / 1e3 - awake.value / 1e7
+
+
 _registrations = {}
 _registration_lock = threading.Lock()
 
@@ -128,6 +140,7 @@ class MccDaq:
                 getattr(dll, function).restype = ctypes.c_int
         self.dll = dll
         self._configured_bits = set()
+        self._slept = slept_seconds()
         self._scan_buffer = None
         try:
             self.board_name = self.probe()
@@ -164,6 +177,10 @@ class MccDaq:
     def digital_output(self, port: int, bit: int, high: bool):
         if port < 0 or bit < 0:
             raise ValueError("MCC digital port and bit must be configured.")
+        slept = slept_seconds()
+        if slept - self._slept > 1:  # The board woke with every line back in input mode.
+            self._configured_bits.clear()
+            self._slept = slept
         if (port, bit) not in self._configured_bits:
             self._checked("cbDConfigBit", self.dll.cbDConfigBit(self.board, port, bit, 1))
             self._configured_bits.add((port, bit))

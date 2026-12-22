@@ -425,6 +425,16 @@ class MotorSerialClient:
             self._observe_twin("telemetry", axis, telemetry)
         return telemetry
 
+    def _share_positions(self, *axes: MotorAxisConfig) -> None:
+        """Read moving axes for a position observer. A failed reading never disturbs the motion."""
+        if getattr(self, "_position_observer", None) is None:
+            return
+        for axis in axes:
+            try:
+                self._notify_position(axis, self.read_position(axis))
+            except Exception:
+                pass
+
     def poll_motor(self, axis: MotorAxisConfig) -> str:
         return self._motion_command(axis, "0")
 
@@ -838,6 +848,7 @@ class MotorSerialClient:
         while (self.check_internal_status(x_axis, 4) != 0) or (self.check_internal_status(y_axis, 5) != 0):
             self._check_motion_cancel()
             time.sleep(0.05)
+            self._share_positions(x_axis, y_axis)
             if self.check_internal_status(x_axis, 4) != 0 and not stop_x:
                 self.move_motor(
                     x_axis,
@@ -870,6 +881,7 @@ class MotorSerialClient:
         while (self.check_internal_status(x_axis, 5) != 0) or (self.check_internal_status(y_axis, 6) != 0):
             self._check_motion_cancel()
             time.sleep(0.05)
+            self._share_positions(x_axis, y_axis)
             if self.check_internal_status(x_axis, 5) != 0 and not stop_x:
                 self.move_motor(
                     x_axis,
