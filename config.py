@@ -424,6 +424,7 @@ class MotionPositionsConfig:
     sample_top:    int = 0    # motor steps
     sample_bottom: int = 0    # motor steps
     sample_bottom_source: dict[str, Any] = field(default_factory=dict)
+    meas_pos_source: dict[str, Any] = field(default_factory=dict)      # the height survey MeasPos came from
 
     @property
     def sample_height(self) -> int:
