@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
+import math
 from pathlib import Path
+import re
 
 
 @dataclass(slots=True)
@@ -27,7 +30,50 @@ class CitSamEntry:
 def _fmt5(value: float | None) -> str:
     if value is None:
         return " " * 5
-    return f"{value:5.1f}"[-5:]
+    text = f"{value:5.1f}"
+    if len(text) > 5:
+        raise ValueError(f"{value:g} doesn't fit the five columns a .sam file has for it.")
+    return text
+
+
+def _location(value: float) -> str:
+    """All the decimals given. A value with one decimal keeps CIT's five columns."""
+    if not math.isfinite(value):
+        raise ValueError("Latitude and longitude must be numbers.")
+    return (f"{value:.1f}" if round(value, 1) == value else format(Decimal(repr(float(value))), "f")).rjust(5)
+
+
+def _columns(text: str) -> list[str] | None:
+    """Split CIT's five-character columns, or None when the text doesn't follow them."""
+    values = []
+    for start in range(0, len(text), 6):
+        value = text[start:start + 5].strip()
+        if text[start + 5:start + 6].strip() or len(value.split()) > 1:
+            return None
+        values.append(value)
+    return values
+
+
+def locality_fields(line: str) -> list[str]:
+    """The seven locality values as text: latitude, longitude, declination, fold axis and bedding.
+
+    CIT and VB6 give each value five columns, so a middle one can be blank. Latitude and
+    longitude may be longer than that. The other columns then follow the longitude.
+    """
+    line = line.rstrip()
+    values = _columns(line)
+    if values is None or len(values) < 2 or not all(values[:2]):
+        longer = re.match(r"\s*(\S+)\s+(\S+)(?:\s(.*))?$", line)
+        rest = _columns(longer[3] or "") if longer else None
+        values = line.split() if rest is None else [longer[1], longer[2], *rest]
+    return (values + [""] * 7)[:7]
+
+
+def _number(text: str) -> float | None:
+    try:
+        return float(text)
+    except ValueError:
+        return None
 
 
 def _slice_float(line: str, start: int, end: int) -> float | None:
@@ -63,16 +109,17 @@ def read_cit_sam(path: str | Path) -> tuple[CitSamHeader, list[CitSamEntry]]:
     locality = lines[idx] if idx < len(lines) else ""
     idx += 1
 
+    latitude, longitude, declination, *others = map(_number, locality_fields(locality))
     header = CitSamHeader(
         format_id=format_id,
         comment=comment,
-        latitude_n=_slice_float(locality, 0, 5) or 0.0,
-        longitude_e=_slice_float(locality, 6, 11) or 0.0,
-        magnetic_declination_e=_slice_float(locality, 12, 17) or 0.0,
-        fold_axis_azimuth=_slice_float(locality, 18, 23),
-        fold_axis_plunge=_slice_float(locality, 24, 29),
-        bedding_strike=_slice_float(locality, 30, 35),
-        bedding_dip=_slice_float(locality, 36, 41),
+        latitude_n=latitude or 0.0,
+        longitude_e=longitude or 0.0,
+        magnetic_declination_e=declination or 0.0,
+        fold_axis_azimuth=others[0],
+        fold_axis_plunge=others[1],
+        bedding_strike=others[2],
+        bedding_dip=others[3],
     )
 
     entries: list[CitSamEntry] = []
@@ -102,14 +149,17 @@ def write_cit_sam(
     include_format_line: bool = True,
 ) -> None:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    declination = header.magnetic_declination_e
+    if declination is not None and round(declination, 1) <= -100:
+        declination += 360  # the same direction, in the five columns there are
 
     locality_line = (
-        f"{_fmt5(header.latitude_n)} {_fmt5(header.longitude_e)} {_fmt5(header.magnetic_declination_e)}"
+        f"{_location(header.latitude_n)} {_location(header.longitude_e)} {_fmt5(declination)}"
         f" {_fmt5(header.fold_axis_azimuth)} {_fmt5(header.fold_axis_plunge)}"
         f" {_fmt5(header.bedding_strike)} {_fmt5(header.bedding_dip)}"
     ).rstrip()
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="latin-1", newline="\r\n") as fh:
         if include_format_line:
             fh.write((header.format_id or "CIT").upper() + "\n")

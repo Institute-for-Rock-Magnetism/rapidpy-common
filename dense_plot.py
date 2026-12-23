@@ -250,6 +250,12 @@ class DensePlot(QtCore.QObject):
             self.view.setXRange(*bounds, padding=padding)
             self.redraw(fit_y=fit_y)
 
+    def set_visible(self, curve, visible: bool):
+        """Show or hide one curve. The automatic voltage range follows the curves still shown."""
+        curve.setVisible(visible)
+        self._sampled_view = None
+        self.redraw()
+
     def redraw(self, *, fit_y: bool = False):
         self._redraw_timer.stop()
         low, high = self.view.viewRange()[0]
@@ -270,7 +276,7 @@ class DensePlot(QtCore.QObject):
             times, values = data.visible(low, high, budget)
             curve.setData(times, values, connect="all" if data.finite else "finite",
                           skipFiniteCheck=data.finite)
-            if len(values):
+            if len(values) and curve.isVisible():
                 start = times.searchsorted(low, side="left")
                 stop = times.searchsorted(high, side="right")
                 visible = values[start:stop] if start < stop else values

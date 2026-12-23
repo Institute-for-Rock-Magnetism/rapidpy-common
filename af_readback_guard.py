@@ -28,6 +28,13 @@ class AfReadbackAbort(RuntimeError):
     """A plausibility trip after verified output recovery."""
 
 
+def _within_run_cap(guard, request, drive_v, limit_v):
+    # The board searches for the monitor target only below fixed-drive mode 3.
+    if guard.run_cap_v is None or request.ramp_mode >= 3:
+        return drive_v, limit_v
+    return min(drive_v, guard.run_cap_v), min(limit_v, guard.run_cap_v)
+
+
 def commissioning_warning(coil):
     return f"WARNING  Readback guard in commissioning mode: no accepted drive calibration for {coil}"
 
@@ -73,6 +80,7 @@ class AfCommissioningGuard:
     cap_v: float
     session: AfCommissioningSession | None
     wiring: tuple
+    run_cap_v: float | None = None  # this ramp's own cap (af_drive_cap)
 
     mode = "commissioning"
     enabled = False
@@ -97,7 +105,7 @@ class AfCommissioningGuard:
         limit = min(self.cap_v, configured_max_v)
         if request.ramp_peak_voltage > limit:
             raise ValueError(f"AF drive exceeds the {self.coil} DAC limit of {limit:g} V.")
-        return request.ramp_peak_voltage, limit
+        return _within_run_cap(self, request, request.ramp_peak_voltage, limit)
 
     def observe_peak(self, monitor_v, drive_v):
         floor_v = 10 * 20 / 65536
@@ -110,7 +118,7 @@ class AfCommissioningGuard:
         return self.session.observe(key, monitor_v / drive_v)
 
     def evidence(self):
-        return dict(drive_cap_v=self.cap_v, enabled=False, ratio_drift_tolerance=_RATIO_DRIFT_TOLERANCE)
+        return dict(drive_cap_v=self.cap_v, run_cap_v=self.run_cap_v, enabled=False, ratio_drift_tolerance=_RATIO_DRIFT_TOLERANCE)
 
 
 @dataclass(frozen=True)
@@ -123,6 +131,7 @@ class AfReadbackGuard:
     settle_s: float
     enabled: bool
     source: str
+    run_cap_v: float | None = None  # this ramp's own cap (af_drive_cap)
 
     mode = "calibrated"
 
@@ -139,7 +148,8 @@ class AfReadbackGuard:
         fixed_limit = min(trigger, configured_max_v)
         if request.ramp_mode == 3 and request.ramp_peak_voltage > fixed_limit:
             raise ValueError(f"AF fixed drive exceeds the guarded limit of {fixed_limit:.6g} V. Reduce the requested drive.")
-        return min(request.ramp_peak_voltage, trigger), min(configured_max_v, trigger) if request.ramp_mode < 3 else configured_max_v
+        return _within_run_cap(self, request, min(request.ramp_peak_voltage, trigger),
+                               min(configured_max_v, trigger) if request.ramp_mode < 3 else configured_max_v)
 
     def mismatch(self, monitor_v, drive_before_v, drive_after_v):
         if (any(not math.isfinite(v) or v < 0 for v in (monitor_v, drive_before_v, drive_after_v))
@@ -162,7 +172,7 @@ class AfReadbackGuard:
         return None
 
     def evidence(self):
-        return dict(source=self.source, drive_cap_v=self.cap_v, tolerance=self.tolerance,
+        return dict(source=self.source, drive_cap_v=self.cap_v, run_cap_v=self.run_cap_v, tolerance=self.tolerance,
                     settle_s=self.settle_s, enabled=self.enabled, drive_to_monitor_and_field=list(
                         zip(self.drive_v, self.monitor_v, self.field_mT)))
 

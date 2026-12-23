@@ -343,6 +343,7 @@ class AdwinRampResult:
     down_slope_vps: float
     timestep_s: float
     points_per_period: float
+    adc_peak_v: float | None = None  # from the captured samples; FPar_4 resets each half-period
 
 
 AdwinRampObserver = Callable[[str, AdwinRampRequest, AdwinRampResult | None, bool], None]
@@ -1228,9 +1229,10 @@ class AdwinAFController:
                     raise AdwinError("The AF calibration ADC capture has an invalid sample count.")
                 samples = AdwinAFController._read_firing_buffer(self, 31, adc_count)
                 retain_firing_adc(self, samples, result.timestep_s, firmware_peak_v=result.monitor_peak_v)
+                result.adc_peak_v = max(abs(self.count_to_voltage(value)) for value in (min(samples), max(samples)))
                 if capture_monitor_peak:
                     # FPar_4 resets each half-period. Reuse the ADC capture for the peak.
-                    result.monitor_peak_v = max(abs(self.count_to_voltage(value)) for value in samples)
+                    result.monitor_peak_v = result.adc_peak_v
             except Exception as exc:
                 record_firing_details(self, monitor_capture_warning=f"AF monitor capture unavailable: {exc}")
                 if capture_monitor_peak:

@@ -744,23 +744,29 @@ def _submit(observation) -> None:
 
 
 def run_observed(controller, method, request, *, source, operation, warning=None, firmware_version=None,
-                 calibration=None, commanded_peak_mT=None, capture_waveform=False, **options):
-    """Observe a controller call. A calibration factory is evaluated after the ramp."""
+                 calibration=None, commanded_peak_mT=None, capture_waveform=False, on_waveform=None, **options):
+    """Observe a controller call. A calibration factory is evaluated after the ramp.
+
+    ``on_waveform(adc_counts, dac_counts, timestep_s)`` receives a completed run's samples.
+    """
     commissioning = getattr(options.get("guard"), "mode", None) == "commissioning"
-    if os.environ.get("RAPID_AF_HISTORY_DISABLED") == "1" and not commissioning:
+    saving = os.environ.get("RAPID_AF_HISTORY_DISABLED") != "1" or commissioning
+    if not saving and on_waveform is None:
         return method(request, **options)
     observation = _FiringObservation(controller, request, {}, warning, capture_waveform=capture_waveform or commissioning)
     token = _ACTIVE_FIRING.set(observation)
     result = error = None
     try:
         result = method(request, **options)
+        if on_waveform is not None and observation.counts is not None and observation.drive_counts is not None:
+            on_waveform(observation.counts, observation.drive_counts, observation.timestep_s)
         return result
     except BaseException as exc:
         error = exc
         raise
     finally:
         _ACTIVE_FIRING.reset(token)
-        if observation.utc is not None:
+        if observation.utc is not None and saving:
             try:
                 context = dict(_CONTEXT.get() or {})
                 meter = context.pop("_meter_readback", None)

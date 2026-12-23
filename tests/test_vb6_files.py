@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from rapidpy_common.data_model import MeasurementStep, SpecimenMeta
 from rapidpy_common.io import sample_files, vb6_format
-from rapidpy_common.io.cit_sam import CitSamEntry, CitSamHeader, read_cit_sam, write_cit_sam
+from rapidpy_common.io.cit_sam import CitSamEntry, CitSamHeader, locality_fields, read_cit_sam, write_cit_sam
 from rapidpy_common.io.magic_writer import append_measurement
 from rapidpy_common.io.rmg_reader import read_rmg
 from rapidpy_common.io.rmg_writer import RmgTreatment, describe_rmg_treatment
@@ -62,6 +62,32 @@ class Vb6FormatTests(unittest.TestCase):
                 treatment = describe_rmg_treatment(label)
                 got = vb6_format.step_label(treatment.step_type, treatment.level, treatment.bias_field_g)
                 self.assertEqual(got, expected)
+
+    def test_sam_locations_keep_every_decimal(self):
+        cases = ((44.1, -93.2, 8.2, None, 12.), (44.97399, -93.2327712345, .5, None, 30.), (-8.5, -103.5, -12.5, 10., None),
+                 (0.00001, 179.123456789, 0., None, None))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'set.sam'
+            for latitude, longitude, declination, fold, bedding in cases:
+                with self.subTest(latitude=latitude, longitude=longitude):
+                    write_cit_sam(path, CitSamHeader(latitude_n=latitude, longitude_e=longitude,
+                        magnetic_declination_e=declination, fold_axis_azimuth=fold, bedding_strike=bedding),
+                        [CitSamEntry('A-1')])
+                    header, entries = read_cit_sam(path)
+                    self.assertEqual((header.latitude_n, header.longitude_e, header.magnetic_declination_e,
+                                      header.fold_axis_azimuth, header.bedding_strike),
+                                     (latitude, longitude, declination, fold, bedding))
+                    self.assertEqual(entries[0].specimen_name, 'A-1')
+            write_cit_sam(path, CitSamHeader(latitude_n=44.1, longitude_e=-93.2, magnetic_declination_e=8.2), [])
+            self.assertEqual(path.read_text().splitlines()[2], ' 44.1 -93.2   8.2', 'one decimal keeps VB6 columns')
+            write_cit_sam(path, CitSamHeader(magnetic_declination_e=-120.), [])
+            self.assertEqual(read_cit_sam(path)[0].magnetic_declination_e, 240.)
+
+    def test_hand_typed_sam_locations(self):
+        for line, expected in ((' 44.1 -103.5   8.2', ['44.1', '-103.5', '8.2']), ('47.2 -122.1', ['47.2', '-122.1', '']),
+                               ('44.97399 -93.23277 0.5', ['44.97399', '-93.23277', '0.5']),
+                               ('44.97399\t-93.23277\t10.5\t20', ['44.97399', '-93.23277', '10.5'])):
+            self.assertEqual(locality_fields(line)[:3], expected, line)
 
     def test_sample_line_and_reading_it_back(self):
         row = specimen_row(step('AF20'), describe_rmg_treatment('AF20'), 'Hargraves Magnetometer')
