@@ -15,6 +15,10 @@ class HardwareError(RuntimeError):
     """Raised when a serial command fails."""
 
 
+class MotorReplyMissing(HardwareError):
+    """A motor command got no reply, or a damaged one. The motor may still have obeyed it."""
+
+
 class _RegisterRefused(HardwareError):
     """An explicit register NAK, as distinct from a transport failure."""
 
@@ -78,6 +82,8 @@ class MotorTelemetry:
 _HEX4_RE = re.compile(r"[0-9A-Fa-f]{4}")
 _LOG = logging.getLogger(__name__)
 HOME_MIN_TRAVEL = 20
+READ_ATTEMPTS = 5
+REPEAT_PAUSE_S = .05
 
 
 def motor_status_words(client, axis: MotorAxisConfig) -> tuple[str, int | None]:
@@ -276,24 +282,42 @@ class MotorSerialClient:
             self.send_ascii(command)
             return self.read_ascii()
 
+    def _query_repeatable(self, command: str) -> str:
+        """Ask again when a reply is missing or damaged.
+
+        Only for reads and for settings that end the same when sent twice. Never
+        use this for a move. A refusal (NAK) is a complete reply and is not repeated.
+        VB6 GetResponse ignores a missing reply and keeps the last position.
+        """
+        with self._io_lock:
+            for attempt in range(1, READ_ATTEMPTS + 1):
+                try:
+                    return self.query_ascii(command)
+                except HardwareError:
+                    if attempt == READ_ATTEMPTS or not self.is_connected:
+                        raise
+                time.sleep(REPEAT_PAUSE_S)  # A late reply is discarded before the next send.
+        raise HardwareError("unreachable motor read state")
+
     @staticmethod
     def _address(axis: MotorAxisConfig) -> str:
         return f"@{axis.address} "
 
-    def _motion_command(self, axis: MotorAxisConfig, body: str, *, check_reply: bool = True) -> str:
+    def _motion_command(self, axis: MotorAxisConfig, body: str, *, check_reply: bool = True,
+                        repeatable: bool = False) -> str:
         command = self._address(axis) + body
         name = getattr(axis, "name", "") or command.split(" ", 1)[0]
         try:
-            reply = self.query_ascii(command)
+            reply = (self._query_repeatable if repeatable else self.query_ascii)(command)
         except HardwareError as exc:
             if not check_reply:
                 raise
-            raise HardwareError(f"{name} command {command!r} failed: {exc}") from exc
+            raise MotorReplyMissing(f"{name} command {command!r} failed: {exc}") from exc
         # query_ascii also emits the exact TX/RX frames to the evidence hook.
         _LOG.debug("%s command %r reply %r", name, command, reply)
         if check_reply:
             if not reply or not reply.strip():
-                raise HardwareError(f"{name} command {command!r}: no reply ({reply!r}).")
+                raise MotorReplyMissing(f"{name} command {command!r}: no reply ({reply!r}).")
             if reply.lstrip().startswith("!"):
                 raise HardwareError(f"{name} command {command!r} NAK: {reply!r}")
         return reply
@@ -372,7 +396,7 @@ class MotorSerialClient:
         if not 1 <= len(registers) <= 4:
             raise ValueError("Quicksilver RRG accepts between one and four registers.")
         register_text = " ".join(str(int(register)) for register in registers)
-        response = self.query_ascii(f"{self._address(axis)}12 {register_text}")
+        response = self._query_repeatable(f"{self._address(axis)}12 {register_text}")
         try:
             return self._parse_register_values(response, len(registers))
         except Exception as exc:
@@ -436,16 +460,16 @@ class MotorSerialClient:
                 pass
 
     def poll_motor(self, axis: MotorAxisConfig) -> str:
-        return self._motion_command(axis, "0")
+        return self._motion_command(axis, "0", repeatable=True)
 
     def read_poll_status(self, axis: MotorAxisConfig) -> int:
         return self._parse_status_word(self.poll_motor(axis))
 
     def clear_poll_status(self, axis: MotorAxisConfig) -> str:
-        return self._motion_command(axis, "1 65535")
+        return self._motion_command(axis, "1 65535", repeatable=True)
 
     def read_position(self, axis: MotorAxisConfig) -> int:
-        response = self.query_ascii(f"{self._address(axis)}12 1")
+        response = self._query_repeatable(f"{self._address(axis)}12 1")
         try:
             pos = self._parse_position(response)
         except Exception as exc:
@@ -456,7 +480,7 @@ class MotorSerialClient:
         return pos
 
     def read_internal_status(self, axis: MotorAxisConfig) -> int:
-        response = self.query_ascii(f"{self._address(axis)}20")
+        response = self._query_repeatable(f"{self._address(axis)}20")
         try:
             return self._parse_status_word(response)
         except Exception as exc:
@@ -472,7 +496,7 @@ class MotorSerialClient:
         return reply
 
     def stop(self, axis: MotorAxisConfig) -> str:
-        reply = self._motion_command(axis, "3 0", check_reply=False)
+        reply = self._motion_command(axis, "3 0", check_reply=False, repeatable=True)
         self._observe_twin("stop_requested", axis)
         return reply
 
@@ -499,16 +523,27 @@ class MotorSerialClient:
         SilverMax still ACKs moves but cannot turn. TTP (146) first sets the
         target to the actual position so the servo holds instead of jumping,
         then EMD (227) enables the driver (Command Reference, EMD and TTP)."""
-        self._motion_command(axis, "146")
-        self._motion_command(axis, "227")
+        self._motion_command(axis, "146", repeatable=True)
+        self._motion_command(axis, "227", repeatable=True)
 
     def reset(self, axis: MotorAxisConfig) -> str:
         return self.query_ascii(f"{self._address(axis)}4")
 
     def zero_target_pos(self, axis: MotorAxisConfig) -> None:
-        self._motion_command(axis, "145", check_reply=False)
+        self._motion_command(axis, "145", check_reply=False, repeatable=True)
         position = self.read_position(axis)
         self._observe_twin("reference_reset", axis, position)
+
+    def _send_relabel(self, axis: MotorAxisConfig, offset: str) -> None:
+        """Send VB6 RelabelPos's offset. The caller reads the position back and tries again."""
+        for body in (offset, "165 1802"):
+            try:
+                self.query_ascii(self._address(axis) + body)
+            except HardwareError as exc:
+                if not self.is_connected:
+                    raise
+                _LOG.warning("%s relabel command %r had no usable reply: %s", axis.name, body, exc)
+                return
 
     def relabel_turning_zero(self, axis: MotorAxisConfig) -> int:
         """Relabel the stationary turning encoder as in VB6 RelabelPos(0)."""
@@ -519,8 +554,7 @@ class MotorSerialClient:
             if abs(position) < 10:
                 return position
             self.zero_target_pos(axis)
-            self.query_ascii(f"{self._address(axis)}11 10  0")
-            self.query_ascii(f"{self._address(axis)}165 1802")
+            self._send_relabel(axis, "11 10  0")
             position = self.read_position(axis)
         if abs(position) >= 10:
             raise HardwareError("Turning position could not be verified within nine counts of zero.")
@@ -546,7 +580,7 @@ class MotorSerialClient:
         per_torque = round(.01 * maximum)
         closed_hold, closed_move, open_hold, open_move = (round(value) * per_torque for value in percentages)
         return self._motion_command(axis, f"149 {closed_hold} {closed_move} {open_hold} {open_move}",
-                                    check_reply=check_reply)
+                                    check_reply=check_reply, repeatable=True)
 
     def move_motor(
         self,
@@ -583,14 +617,47 @@ class MotorSerialClient:
         # halt must never overtake a checked but not yet transmitted move.
         with self._io_lock:
             self._check_motion_cancel()
-            reply = self._motion_command(
-                axis, f"{opcode} {target} {use_accel} {velocity} {stop_enable} {stop_condition}"
+            reply = self._send_move(
+                axis, f"{opcode} {target} {use_accel} {velocity} {stop_enable} {stop_condition}", target,
+                repeatable=not relative_mode and not stop_enable,
             )
         self._observe_twin("request", axis, target, relative_mode, velocity, use_accel)
         if wait_for_stop:
             self.wait_for_motor_stop(axis)
         final_pos = self.read_position(axis)
         return MoveResult(target=target, final_position=final_pos, success=True, reply=reply)
+
+    def _send_move(self, axis: MotorAxisConfig, body: str, target: int, *, repeatable: bool) -> str:
+        """Send a move. If only its reply is lost, look at the motor instead of stopping the run.
+
+        VB6 ignores the reply. A move seen under way continues to the caller's position
+        check. A motor that did not start gets a plain move to a fixed position once more;
+        relative and switch-seeking moves are never sent twice.
+        """
+        before = self._last_position.get(axis.motor_id)
+        for last in ((False, True) if repeatable else (True,)):
+            self._check_motion_cancel()
+            try:
+                return self._motion_command(axis, body)
+            except MotorReplyMissing as exc:
+                if self._move_started(axis, before, target if repeatable else None):
+                    _LOG.warning("%s The motor moved, so the run goes on.", exc)
+                    return ""
+                if last:
+                    raise
+                _LOG.warning("%s The motor did not move, so the move is sent once more.", exc)
+        raise HardwareError("unreachable motor move state")
+
+    def _move_started(self, axis: MotorAxisConfig, before: int | None, target: int | None) -> bool:
+        for _ in range(4):
+            time.sleep(REPEAT_PAUSE_S)
+            position = self.read_position(axis)
+            if (before is not None and abs(position - before) >= 5) or (
+                    target is not None and abs(position - target) < 5):
+                return True
+            if self.read_registers(axis, (7,))[0]:
+                return True
+        return False
 
     def _check_motion_cancel(self, axis=None):
         check = getattr(self, '_motion_cancel_check', None)
@@ -703,10 +770,16 @@ class MotorSerialClient:
         )
         if not wait_for_stop:
             return result
-        final_angle = convert_pos_to_angle(result.final_position, self.config.turning_motor_full_rotation)
-        angle_delta = abs((final_angle - angle) % 360)
-        if angle_delta > 180:
-            angle_delta = 360 - angle_delta
+
+        def error(position):
+            delta = abs((convert_pos_to_angle(position, self.config.turning_motor_full_rotation) - angle) % 360)
+            return min(delta, 360 - delta)
+
+        angle_delta = error(result.final_position)
+        if angle_delta > 3.0:
+            # VB6 TurningMotorRotate turns once more before it reports an error.
+            result = self.move_motor(axis, target, self.config.turner_speed, acceleration=4831)
+            angle_delta = error(result.final_position)
         outcome = MoveResult(target=result.target, final_position=result.final_position, success=angle_delta <= 5.0)
         if not outcome.success:
             self._observe_twin("proof", axis, outcome.final_position, False, "Turn exceeded its tolerance")
@@ -781,8 +854,7 @@ class MotorSerialClient:
                 return
             self._check_motion_cancel()
             self.zero_target_pos(axis)
-            self.query_ascii(f"{self._address(axis)}11 10 {-int(pos)}")
-            self.query_ascii(f"{self._address(axis)}165 1802")
+            self._send_relabel(axis, f"11 10 {-int(pos)}")
             moved_reference = True
         raise HardwareError(f"Unable to relabel motor {axis.name} to position {pos}.")
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import math
 
 XY_REACH_STEPS = .1
+XY_CUP_STEPS = .2  # Which cup the table is at. Cups are over two steps apart.
 
 
 def _integer(value, name):
@@ -157,13 +158,20 @@ class QueueStationGeometry:
         landing (its check compares unset variables)."""
         return abs(self.one_step) * XY_REACH_STEPS
 
+    def xy_cup_reach(self):
+        """Counts within which a stopped table is identified as at a cup."""
+        return abs(self.one_step) * XY_CUP_STEPS
+
     def slot_from_xy_counts(self, x, y):
+        """The one cup within 20% of OneStep, about 200 counts, in both X and Y.
+
+        On 31 Dec 2026 normal moves landed up to 58 counts off. VB6 accepts 1,000."""
         if not self.use_xy_table:
             raise ValueError('A chain station requires its chain position readback.')
         x, y = _integer(x, 'X readback'), _integer(y, 'Y readback')
         if any(not -(2**31) <= value < 2**31 for value in (x, y)):
             raise ValueError('XY readback exceeds signed 32-bit controller limits.')
-        reach = self.xy_reach()
+        reach = self.xy_cup_reach()
         matches = [slot for slot, target_x, target_y in self.xy_positions
                    if abs(x - target_x) <= reach and abs(y - target_y) <= reach]
         if len(matches) != 1:

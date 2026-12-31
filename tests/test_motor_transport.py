@@ -44,12 +44,14 @@ class MotorTransportEvidenceTests(unittest.TestCase):
         client._port = "COM3"
         return client, serial, events
 
-    def test_motion_rejects_nak_and_missing_replies_before_position_reads(self):
+    @mock.patch("rapidpy_common.hardware.time.sleep", return_value=None)
+    def test_motion_rejects_nak_and_an_unanswered_move_that_did_not_start(self, _sleep):
         axis = MotorAxisConfig("UpDown", 3, 16)
         ack = b"@16 ACK 0000\r"
         for raw in (b"! 10 0086 0004\r", b"", b" \r"):
             with self.subTest(raw=raw):
-                client, serial, events = self._client([ack, ack, raw])
+                still = [b"# 10 000C 0000 0000\r"] * 8
+                client, serial, events = self._client([ack, ack, raw, *still])
                 with self.assertRaises(HardwareError) as caught:
                     client.move_motor(axis, 195000, 1000, stop_enable=-1, stop_condition=1)
                 message = str(caught.exception)
@@ -58,8 +60,56 @@ class MotorTransportEvidenceTests(unittest.TestCase):
                 self.assertIn("! 10 0086 0004" if raw.startswith(b"!") else "no reply", message)
                 if not raw.strip():
                     self.assertIn(repr(raw), message)
-                self.assertEqual(len(serial.writes), 3)
-                self.assertEqual(events[-1][1], raw.decode())
+                self.assertEqual(len([line for line in serial.writes if b" 134 " in line]), 1)
+                if raw.startswith(b"!"):
+                    self.assertEqual(len(serial.writes), 3)
+                    self.assertEqual(events[-1][1], raw.decode())
+
+    @mock.patch("rapidpy_common.hardware.time.sleep", return_value=None)
+    def test_missing_or_damaged_read_replies_are_asked_for_again(self, _sleep):
+        axis = MotorAxisConfig("UpDown", 3, 16)
+        for bad in (b"", b"# 10 000C", b" \r"):
+            client, serial, _ = self._client([bad, bad, b"# 10 000C 0000 0009\r"])
+            self.assertEqual(client.read_position(axis), 9)
+            self.assertEqual(serial.writes, [b"@16 12 1\r\n"] * 3)
+        client, serial, _ = self._client([b"", b"* 10\r"])
+        self.assertEqual(client.stop(axis), "* 10")
+
+    @mock.patch("rapidpy_common.hardware.time.sleep", return_value=None)
+    def test_silent_motor_still_fails_after_five_reads(self, _sleep):
+        client, serial, _ = self._client([])
+        with self.assertRaisesRegex(HardwareError, "no reply"):
+            client.read_internal_status(MotorAxisConfig("UpDown", 3, 16))
+        self.assertEqual(len(serial.writes), 5)
+
+    @mock.patch("rapidpy_common.hardware.time.sleep", return_value=None)
+    def test_refused_reads_are_not_repeated(self, _sleep):
+        client, serial, _ = self._client([b"! 10 000C 0004\r"])
+        with self.assertRaises(HardwareError):
+            client.read_position(MotorAxisConfig("UpDown", 3, 16))
+        self.assertEqual(len(serial.writes), 1)
+
+    @mock.patch("rapidpy_common.hardware.time.sleep", return_value=None)
+    def test_unanswered_move_that_started_goes_on(self, _sleep):
+        ack, moved = b"@16 ACK 0000\r", b"# 10 000C 0000 0064\r"
+        for relative in (False, True):
+            client, serial, _ = self._client([ack, ack, b"", moved, moved])
+            result = client.move_motor(MotorAxisConfig("UpDown", 3, 16), 100, 1000, wait_for_stop=False,
+                                       relative_mode=relative)
+            self.assertEqual(result.final_position, 100)
+            self.assertEqual(len([line for line in serial.writes if b" 13" in line]), 1)
+
+    @mock.patch("rapidpy_common.hardware.time.sleep", return_value=None)
+    def test_unanswered_move_that_did_not_start_is_sent_again_only_to_a_fixed_position(self, _sleep):
+        ack, still = b"@16 ACK 0000\r", [b"# 10 000C 0000 0000\r"] * 8
+        axis = MotorAxisConfig("UpDown", 3, 16)
+        client, serial, _ = self._client([ack, ack, b"", *still, ack, b"# 10 000C 0000 0064\r"])
+        self.assertEqual(client.move_motor(axis, 100, 1000, wait_for_stop=False).final_position, 100)
+        self.assertEqual(len([line for line in serial.writes if b" 134 " in line]), 2)
+        client, serial, _ = self._client([ack, ack, b"", *still])
+        with self.assertRaisesRegex(HardwareError, "no reply"):
+            client.move_motor(axis, 100, 1000, wait_for_stop=False, relative_mode=True)
+        self.assertEqual(len([line for line in serial.writes if b" 135 " in line]), 1)
 
     def test_relative_move_refusal_preserves_nak_and_never_waits(self):
         client, serial, _ = self._client([b"# 10 0000 F000\r", b"ACK\r", b"! 10 0087 0002\r"])
