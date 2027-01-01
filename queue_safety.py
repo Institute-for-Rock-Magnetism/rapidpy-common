@@ -51,6 +51,17 @@ class QueueSafeStateRecord:
 
 
 @dataclass(frozen=True)
+class _VerifiedEvent:
+    """What later steps need from an event whose whole earlier history was checked."""
+    sha256: str
+    stage_count: int
+    depth: int
+    previous: dict | None
+    family: str
+    contexts: dict
+
+
+@dataclass(frozen=True)
 class QueueVacuumHoldRecord:
     hold_acknowledged: bool
     raw_acknowledgements: tuple[str, ...]
@@ -373,19 +384,33 @@ class QueueSafetyStore(HardwareSafetyStore):
             raise HardwareSafetyError('Queue stage evidence could not be persisted: ' + str(exc)) from exc
         return dict(id=event_id, sha256=hashlib.sha256(payload).hexdigest())
 
-    def verify_history(self, state, *, latest_only=False):
-        """Validate every linked event before declaring the entire queue safe."""
-        head, seen = state['history_head'], set()
+    def verify_history(self, state, *, latest_only=False, full=False):
+        """Validate every linked event before declaring the entire queue safe.
+
+        Events are immutable and linked by checksum, so one that this store has
+        checked back to the first is not read again while the queue runs. The
+        newest event is always read. ``full`` reads them all, as finishing and
+        recovering a queue do. Without this, every step of a long queue reread
+        the whole history, and a 99-sample tray lost about 40 s per sample.
+        """
+        known = self._verified_events(state)
+        if full:
+            known.clear()
+        head, seen, fresh = state['history_head'], set(), []
         expected_count = state['stage_count']
         if state['stage'] is not None and state['stage']['record'] is None:
             expected_count -= 1
-        first = True
+        depth = 0
         while head is not None:
             try:
                 _head(head)
                 if head['id'] in seen:
                     raise ValueError('queue evidence cycle')
                 seen.add(head['id'])
+                checked = known.get(head['id']) if fresh else None
+                if checked and checked.sha256 == head['sha256'] and checked.stage_count == expected_count:
+                    depth, expected_count = checked.depth, 0
+                    break
                 event = self.stage_event(state['token'], head)
                 count = event['stage_count']
                 if type(count) is not int or count < 1 or count != expected_count:
@@ -393,16 +418,20 @@ class QueueSafetyStore(HardwareSafetyStore):
                 event_state = dict(state, status='pending', stage=event['stage'], stage_count=count,
                     history_head=head)
                 validate_queue_state(event_state)
-                if first and state['stage']['record'] is not None and _canonical(event['stage']) != _canonical(state['stage']):
+                if not fresh and state['stage']['record'] is not None and _canonical(event['stage']) != _canonical(state['stage']):
                     raise ValueError('latest queue evidence does not match the latched stage')
                 if latest_only:
                     return 1
-                first = False
+                fresh.append((head, event))
                 head = event['previous']
                 if head is not None:
                     _head(head)
-                    prior_payload = self._event_path(state['token'], head['id']).read_bytes()
-                    prior_count = json.loads(prior_payload)['stage_count']
+                    prior = known.get(head['id'])
+                    if prior and prior.sha256 == head['sha256']:
+                        prior_count = prior.stage_count
+                    else:
+                        prior_payload = self._event_path(state['token'], head['id']).read_bytes()
+                        prior_count = json.loads(prior_payload)['stage_count']
                     if prior_count not in {count, count - 1}:
                         raise ValueError('queue evidence stages are missing or reordered')
                     if prior_count == count - 1:
@@ -411,7 +440,20 @@ class QueueSafetyStore(HardwareSafetyStore):
                 raise HardwareSafetyError('Queue evidence cannot be verified: ' + str(exc)) from exc
         if expected_count not in {0, 1}:
             raise HardwareSafetyError('Queue evidence history is incomplete.')
-        return len(seen)
+        for head, event in reversed(fresh):  # Only after the whole chain passed.
+            depth += 1
+            stage = event['stage']
+            known[head['id']] = _VerifiedEvent(head['sha256'], event['stage_count'], depth, event['previous'],
+                stage['family'], {key: value for key, value in (stage['record'] or {}).items() if key.endswith('_context')})
+        return depth
+
+    def _verified_events(self, state):
+        """Events of this queue that this store has already checked back to the first."""
+        token, profile = state['token'], state['profile']
+        cached = getattr(self, '_verified_history', None)
+        if cached is None or cached[0] != token or cached[1] != profile:
+            cached = self._verified_history = (token, profile, {})
+        return cached[2]
 
     def latest_transfer_context(self, token):
         """Read transfer identity from the original pending plan or linked evidence.
@@ -448,14 +490,12 @@ class QueueSafetyStore(HardwareSafetyStore):
             context['phase'] = 'unverified'
             return context
         head = state['history_head']
+        events = self._verified_events(state)
         while head:
-            payload = self._event_path(token, head['id']).read_bytes()
-            if hashlib.sha256(payload).hexdigest() != head['sha256']:
-                raise HardwareSafetyError('Queue transfer evidence changed during read.')
-            event = json.loads(payload)
-            if event['stage']['family'] in invalidating_families:
+            event = events[head['id']]
+            if event.family in invalidating_families:
                 raise HardwareSafetyError('Verify participating field outputs off again after the latest treatment.')
-            context = event['stage']['record'].get(key)
+            context = event.contexts.get(key)
             if context is not None:
                 context = _snapshot(context)
                 if not isinstance(context, dict):
@@ -463,7 +503,7 @@ class QueueSafetyStore(HardwareSafetyStore):
                 if stage and stage['status'] == 'pending':
                     context['phase'] = 'unverified'
                 return context
-            head = event['previous']
+            head = event.previous
         return None
 
     def finish_stage(self, token, stage_token, profile, record):
@@ -520,7 +560,7 @@ class QueueSafetyStore(HardwareSafetyStore):
             state = self._queue(token, profile)
             if state['stage'] and state['stage']['status'] != 'verified':
                 raise HardwareSafetyError('Queue cannot finish before its active stage is verified.')
-            self.verify_history(state)
+            self.verify_history(state, full=True)
             state['record'] = snapshot
             if record.safe_state_confirmed is True and record.simulated is False:
                 state['status'] = 'verified'
@@ -542,7 +582,7 @@ class QueueSafetyStore(HardwareSafetyStore):
             if any(ready.get(key) != snapshot.get(key) for key in ('field_record', 'fields_off_verified',
                     'motor_observations', 'motors_stopped_verified', 'clearance_verified', 'stage_token', 'scope')):
                 raise HardwareSafetyError('Restart shutdown evidence changed after authorizing OFF.')
-            self.verify_history(state)
+            self.verify_history(state, full=True)
             stage.update(status='aborted', record=snapshot)
             try:
                 _validate_restart_shutdown(stage, profile)
@@ -584,7 +624,7 @@ class QueueWorkflowSession:
             state = store.pending(profile)
             if not state or state['family'] != 'queue':
                 raise HardwareSafetyError('No matching unfinished queue exists.')
-            store.verify_history(state)
+            store.verify_history(state, full=True)
             return cls(store, state['token'], lease, recovering=True)
         except BaseException:
             lease.__exit__(None, None, None)
@@ -634,7 +674,7 @@ class QueueWorkflowSession:
             if (not state or state['family'] != 'queue' or state['token'] != self.token
                     or state['status'] != 'verified' or state['record'] != _record_snapshot(record)):
                 raise HardwareSafetyError('The exact original verified queue finish is required for settlement.')
-            self.store.verify_history(state)
+            self.store.verify_history(state, full=True)
             self._owner = threading.get_ident()
             self._depth += 1
             try:
