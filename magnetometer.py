@@ -8,7 +8,7 @@ diagnostic, and logging code can produce auditable reading evidence.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable
 
 from rapidpy_common.config import CalibrationConfig
@@ -19,6 +19,8 @@ Position4 = tuple[Vector3, Vector3, Vector3, Vector3]
 
 # VB6 JumpThreshold: a specimen or holder block is repeated when its two zeros differ by more than this.
 DEFAULT_MAX_CONTINUOUS_ZERO_DRIFT = 0.1
+# VB6 StrongMom: a zero jump is negligible at or above this moment, so the block is not repeated.
+STRONG_MOMENT_EMU = 0.02
 # VB6 NbTry: three attempts in all, then the queue keeps the last block and goes on.
 DEFAULT_FLUX_RETRIES = 2
 DEFAULT_AXIS_FLUX_INCREMENTS: Vector3 = (0.090, 0.106, 0.066)
@@ -361,8 +363,9 @@ def reduce_bracketed_measurement(
     """Validate, baseline-correct, rotate, and average one 2G block.
 
     Discontinuous zero pairs and dominant monotonic holder staircases are
-    rejected.  No result is returned for callers to save or propagate, unless the
-    block says it was kept after its last attempt; its validation then stays invalid.
+    rejected, unless the moment is at least ``STRONG_MOMENT_EMU``.  No result is
+    returned for callers to save or propagate, unless the block says it was kept
+    after its last attempt; its validation then stays invalid.
     """
 
     zero_before = _coerce_vector(block.zero_before, "zero_before")
@@ -380,9 +383,6 @@ def reduce_bracketed_measurement(
         zero_after,
         max_continuous_drift=max_continuous_drift,
     )
-    if not validation.valid and not block.kept_after_rejection:
-        raise FluxCountDiscontinuityError(validation.reason, validation)
-
     baseline_adjusted: list[Vector3] = []
     for index, (sample, holder) in enumerate(zip(positions, holder_positions), start=1):
         end_weight = index / 5.0
@@ -409,8 +409,6 @@ def reduce_bracketed_measurement(
             flux_step_axes=validation.flux_step_axes,
             reason=f"dominant monotonic holder {axis} staircase, span={span:.6f}",
         )
-        if not block.kept_after_rejection:
-            raise FluxCountDiscontinuityError(staircase_validation.reason, staircase_validation)
         if validation.valid:
             validation = staircase_validation
 
@@ -434,6 +432,11 @@ def reduce_bracketed_measurement(
     )
     if not all(math.isfinite(value) for value in (*mean_raw, *moment)):
         raise ValueError("bracketed measurement contains non-finite reduced values")
+
+    if not validation.valid and not block.kept_after_rejection:
+        if vector_magnitude(moment) < STRONG_MOMENT_EMU:
+            raise FluxCountDiscontinuityError(validation.reason, validation)
+        validation = replace(validation, valid=True, reason=f"strong moment, not repeated: {validation.reason}")
 
     average_magnitude = math.sqrt(sum(axis * axis for axis in mean_raw))
     drift = tuple(end - start for start, end in zip(zero_before, zero_after))
