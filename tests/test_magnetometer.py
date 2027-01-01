@@ -148,6 +148,19 @@ class MagnetometerTests(unittest.TestCase):
                         with self.assertRaises(FluxCountDiscontinuityError):
                             reduce_bracketed_measurement(block)
 
+    def test_strong_moment_is_not_repeated_for_a_zero_jump(self) -> None:
+        def block(moment_emu):
+            m = moment_emu / 1e-5
+            return BracketedMeasurementBlock((0., 0., 0.), ((m, 0., 0.), (0., m, 0.), (-m, 0., 0.), (0., -m, 0.)),
+                                             (0., 0., 4.56))
+
+        result = reduce_bracketed_measurement(block(.021))
+        self.assertTrue(result.validation.valid)
+        self.assertIn("strong moment, not repeated", result.validation.reason)
+        self.assertAlmostEqual(result.validation.deltas[2], 4.56)
+        with self.assertRaisesRegex(FluxCountDiscontinuityError, "Z=4.56"):
+            reduce_bracketed_measurement(block(.019))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
