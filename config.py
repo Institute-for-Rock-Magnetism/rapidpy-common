@@ -152,6 +152,28 @@ class SquidConfig:
                     sigma_factor=self.holder_sigma_factor, warning_fraction=self.holder_warning_fraction)
 
 
+DEFAULT_CSD_LIMIT_DEG = 8.0  # VB6 RemeasureCSDThreshold
+
+
+def valid_csd_limit(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and 0 < value <= 180
+
+
+@dataclass
+class MeasurementChecksConfig:
+    """Limits the operator sets for accepted results.
+
+    Kept apart from ``SquidConfig``: a queue stops if those instrument settings change while
+    it runs, but a new limit should just apply from the next specimen.
+    """
+
+    csd_limit_deg: float = DEFAULT_CSD_LIMIT_DEG
+
+    def __post_init__(self) -> None:
+        if not valid_csd_limit(self.csd_limit_deg):
+            self.csd_limit_deg = DEFAULT_CSD_LIMIT_DEG
+
+
 @dataclass
 class IrmArmConfig:
     irm_max_field:  float = 1000.0   # mT
@@ -538,6 +560,7 @@ class TwinDisplayConfig:
 class AppConfig:
     general:    GeneralConfig      = field(default_factory=GeneralConfig)
     squid:      SquidConfig        = field(default_factory=SquidConfig)
+    measurement_checks: MeasurementChecksConfig = field(default_factory=MeasurementChecksConfig)
     irm_arm:    IrmArmConfig       = field(default_factory=IrmArmConfig)
     pulse_irm:  PulseIrmConfig     = field(default_factory=PulseIrmConfig)
     af_demag:   AfDemagConfig      = field(default_factory=AfDemagConfig)
@@ -630,6 +653,7 @@ class AppConfig:
         return cls(
             general=    _merge(GeneralConfig,       d.get("general",     {})),
             squid=      _merge(SquidConfig,         d.get("squid",       {})),
+            measurement_checks=_merge(MeasurementChecksConfig, d.get("measurement_checks", {})),
             irm_arm=    _merge(IrmArmConfig,        d.get("irm_arm",     {})),
             pulse_irm=  relay_config(PulseIrmConfig,      d.get("pulse_irm",   {})),
             af_demag=   relay_config(AfDemagConfig,       d.get("af_demag",    {})),
@@ -682,7 +706,8 @@ def read_config_backup(path: Path | str) -> AppConfig:
     config_payload = payload.get("config")
     if not isinstance(config_payload, dict):
         raise ValueError("Settings backup does not contain a configuration object.")
-    required_sections = {field.name for field in dataclasses.fields(AppConfig)} - {"twin_display", "hirst_meter_profile"}
+    required_sections = {field.name for field in dataclasses.fields(AppConfig)} - {
+        "twin_display", "hirst_meter_profile", "measurement_checks"}
     missing = sorted(required_sections - set(config_payload))
     if missing:
         raise ValueError("Settings backup is missing sections: " + ", ".join(missing))

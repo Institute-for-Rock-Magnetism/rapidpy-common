@@ -21,6 +21,8 @@ Position4 = tuple[Vector3, Vector3, Vector3, Vector3]
 DEFAULT_MAX_CONTINUOUS_ZERO_DRIFT = 0.1
 # VB6 StrongMom: a zero jump is negligible at or above this moment, so the block is not repeated.
 STRONG_MOMENT_EMU = 0.02
+# VB6 MomMinForRedo: at or below this moment a large CSD is expected, so the block is not repeated for it.
+MIN_MOMENT_FOR_CSD_REPEAT_EMU = 2e-8
 # VB6 NbTry: three attempts in all, then the queue keeps the last block and goes on.
 DEFAULT_FLUX_RETRIES = 2
 DEFAULT_AXIS_FLUX_INCREMENTS: Vector3 = (0.090, 0.106, 0.066)
@@ -569,6 +571,15 @@ def _holder_average(holder_positions: Position4) -> Vector3:
         (-y4, -x4, z4),
     )
     return tuple(sum(vector[axis] for vector in corrected) / 4.0 for axis in range(3))  # type: ignore[return-value]
+
+
+def csd_over_limit(csd_deg: float, limit_deg: float) -> bool:
+    """Whether positions scatter more than the limit.
+
+    Real scatter stays below 94 degrees. VB6's formula gives a huge CSD for positions that
+    agree exactly, as practice readings can, so such a value is never over the limit.
+    """
+    return limit_deg < csd_deg <= 180.0
 
 
 def _fischer_sd_deg(holder_frame: Position4) -> float:
