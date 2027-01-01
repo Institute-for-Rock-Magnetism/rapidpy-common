@@ -17,11 +17,10 @@ from rapidpy_common.config import CalibrationConfig
 Vector3 = tuple[float, float, float]
 Position4 = tuple[Vector3, Vector3, Vector3, Vector3]
 
-DEFAULT_MAX_CONTINUOUS_ZERO_DRIFT = 0.02
-# VB6 NbTry: three attempts in all, then the queue keeps a specimen's last block and goes on.
+# VB6 JumpThreshold: a specimen or holder block is repeated when its two zeros differ by more than this.
+DEFAULT_MAX_CONTINUOUS_ZERO_DRIFT = 0.1
+# VB6 NbTry: three attempts in all, then the queue keeps the last block and goes on.
 DEFAULT_FLUX_RETRIES = 2
-# A holder block is subtracted from every specimen, so it gets six attempts and is never kept.
-HOLDER_FLUX_RETRIES = 5
 DEFAULT_AXIS_FLUX_INCREMENTS: Vector3 = (0.090, 0.106, 0.066)
 DEFAULT_MAX_OBSERVATION_AGE_S = 30.0
 AXIS_NAMES: tuple[str, str, str] = ("X", "Y", "Z")
@@ -399,7 +398,8 @@ def reduce_bracketed_measurement(
             )
         )
 
-    staircase_axis = _dominant_monotonic_axis(tuple(baseline_adjusted))
+    # A zero jump leaves a slope of up to 0.6 of its size, so an allowed jump is never a staircase.
+    staircase_axis = _dominant_monotonic_axis(tuple(baseline_adjusted), minimum_span=max_continuous_drift)
     if staircase_axis is not None:
         axis, span = staircase_axis
         staircase_validation = ZeroPairValidation(
@@ -641,7 +641,7 @@ def _coerce_position4(values: Iterable[Iterable[float]], name: str) -> Position4
 def _dominant_monotonic_axis(
     positions: Position4,
     *,
-    minimum_span: float = 0.04,
+    minimum_span: float,
     dominance_ratio: float = 2.0,
 ) -> tuple[str, float] | None:
     names = ("X", "Y", "Z")

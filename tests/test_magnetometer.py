@@ -85,6 +85,7 @@ class MagnetometerTests(unittest.TestCase):
         validation = validate_zero_pair(
             (-1.0436457, 0.0, 0.0),
             (-0.95364007, 0.0, 0.0),
+            max_continuous_drift=0.02,
         )
 
         self.assertFalse(validation.valid)
@@ -98,7 +99,7 @@ class MagnetometerTests(unittest.TestCase):
             zero_after=(-0.95364007, 0.0, 0.0),
         )
         with self.assertRaisesRegex(FluxCountDiscontinuityError, "bracketing zeros"):
-            reduce_bracketed_measurement(block)
+            reduce_bracketed_measurement(block, max_continuous_drift=0.02)
 
     def test_reduces_stable_bracketed_block_only_after_validation(self) -> None:
         block = BracketedMeasurementBlock(
@@ -133,7 +134,19 @@ class MagnetometerTests(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(FluxCountDiscontinuityError, "monotonic holder X staircase"):
-            reduce_bracketed_measurement(block)
+            reduce_bracketed_measurement(block, max_continuous_drift=0.02)
+        self.assertTrue(reduce_bracketed_measurement(block).validation.valid)
+
+    def test_specimen_limit_is_vb6_jump_threshold_and_an_allowed_jump_is_not_a_staircase(self) -> None:
+        for size, accepted in ((.066, True), (.09, True), (.0999, True), (.106, False)):
+            for zeros in (((size, 0., 0.), (0., 0., 0.)), ((0., 0., 0.), (0., 0., size))):
+                block = BracketedMeasurementBlock(zeros[0], ((0., 0., 0.),) * 4, zeros[1])
+                with self.subTest(size=size, zeros=zeros):
+                    if accepted:
+                        self.assertTrue(reduce_bracketed_measurement(block).validation.valid)
+                    else:
+                        with self.assertRaises(FluxCountDiscontinuityError):
+                            reduce_bracketed_measurement(block)
 
 
 if __name__ == "__main__":
